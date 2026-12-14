@@ -339,6 +339,76 @@ public class agent_player extends script.base_script
                 detail[0] = done ? "revived" : "revive failed";
                 return done;
             }
+            case "revoke_skills":
+            {
+                // Revoke every skill whose name starts with one of `prefixes` (comma list, each
+                // [a-z0-9_]{6,}). A skill with dependants refuses to go, so loop like the QA tool's
+                // respec does until a pass removes nothing. Used to clear legacy (pre-NGE)
+                // profession trees that hand the NGE client commands it does not know.
+                String raw = str(p, "prefixes");
+                java.util.List<String> prefixes = new java.util.ArrayList<String>();
+                for (String s : raw.split(","))
+                {
+                    String t = s.trim().toLowerCase();
+                    if (!t.matches("[a-z0-9_]{6,60}"))
+                    {
+                        detail[0] = "bad prefix '" + t + "' (6+ chars of a-z, 0-9, _)";
+                        return false;
+                    }
+                    prefixes.add(t);
+                }
+                if (prefixes.isEmpty())
+                {
+                    detail[0] = "no prefixes";
+                    return false;
+                }
+                int revoked = 0;
+                for (int pass = 0; pass < 12; ++pass)
+                {
+                    String[] skills = getSkillListingForPlayer(self);
+                    int before = revoked;
+                    if (skills != null)
+                    {
+                        for (String s : skills)
+                        {
+                            for (String pre : prefixes)
+                            {
+                                if (s != null && s.startsWith(pre) && hasSkill(self, s))
+                                {
+                                    skill.revokeSkillSilent(self, s);
+                                    if (!hasSkill(self, s))
+                                    {
+                                        ++revoked;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (revoked == before)
+                    {
+                        break;
+                    }
+                }
+                int left = 0;
+                String[] after = getSkillListingForPlayer(self);
+                if (after != null)
+                {
+                    for (String s : after)
+                    {
+                        for (String pre : prefixes)
+                        {
+                            if (s != null && s.startsWith(pre))
+                            {
+                                ++left;
+                                break;
+                            }
+                        }
+                    }
+                }
+                detail[0] = "revoked " + revoked + " skill(s) matching " + raw + (left > 0 ? ", " + left + " still held" : "");
+                return left == 0;
+            }
             case "clearbuffs":
             {
                 boolean done = buff.removeAllBuffs(self);
