@@ -167,7 +167,7 @@ public class magaoidh_agent extends script.base_script
         byte[] bytes = (json + "\n").getBytes(StandardCharsets.UTF_8);
         if (bytes.length > MAX_EVENT_BYTES)
         {
-            LOG("magaoidh_agent", "event dropped, too long (" + bytes.length + " bytes)");
+            System.err.println("magaoidh_agent: " + "event dropped, too long (" + bytes.length + " bytes)");
             return;
         }
         synchronized (EVENTS_LOCK)
@@ -187,7 +187,7 @@ public class magaoidh_agent extends script.base_script
             }
             catch (IOException | SecurityException e)
             {
-                LOG("magaoidh_agent", "cannot write " + EVENTS_FILE + ": " + e);
+                System.err.println("magaoidh_agent: " + "cannot write " + EVENTS_FILE + ": " + e);
             }
         }
     }

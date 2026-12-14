@@ -97,14 +97,16 @@ public class agent extends script.base_script
             return err(id, why[0]);
         }
         q.put("verb", verb);
-        if (!messageTo(player, magaoidh_agent.MSG_DO, magaoidh_agent.toDictionary(q), 0, false))
+        // remoteMessageTo, not messageTo: messageTo calls getSelf(), and a console handler has no
+        // self (EmptyStackException). The native call needs none and routes to the authoritative server.
+        if (!remoteMessageTo(player, magaoidh_agent.MSG_DO, magaoidh_agent.toDictionary(q).pack(), 0, false, null, null))
         {
             return err(id, "messageTo failed");
         }
         return ok(id, "accepted");
     }
 
-    public String ping(String strParam) throws InterruptedException
+    private String pingImpl(String strParam) throws InterruptedException
     {
         Map<String, String> q = magaoidh_agent.parseQuery(strParam);
         String bad = badRequest(strParam, q);
@@ -115,7 +117,7 @@ public class agent extends script.base_script
         return ok(q.get("id"), "pong");
     }
 
-    public String whois(String strParam) throws InterruptedException
+    private String whoisImpl(String strParam) throws InterruptedException
     {
         Map<String, String> q = magaoidh_agent.parseQuery(strParam);
         String bad = badRequest(strParam, q);
@@ -141,22 +143,22 @@ public class agent extends script.base_script
         return ok(id, "oid=" + magaoidh_agent.oidString(player) + " online=" + (isPlayerConnected(player) ? "1" : "0"));
     }
 
-    public String grant(String strParam) throws InterruptedException
+    private String grantImpl(String strParam) throws InterruptedException
     {
         return dispatch("grant", strParam);
     }
 
-    public String act(String strParam) throws InterruptedException
+    private String actImpl(String strParam) throws InterruptedException
     {
         return dispatch("act", strParam);
     }
 
-    public String spawn(String strParam) throws InterruptedException
+    private String spawnImpl(String strParam) throws InterruptedException
     {
         return dispatch("spawn", strParam);
     }
 
-    public String qatool(String strParam) throws InterruptedException
+    private String qatoolImpl(String strParam) throws InterruptedException
     {
         return dispatch("qatool", strParam);
     }
@@ -167,7 +169,7 @@ public class agent extends script.base_script
      * C++DestroySelf. Player characters are refused (playerExists works for unloaded ids); other
      * checks (structures, ownership) only apply to objects loaded on this server.
      */
-    public String destroy(String strParam) throws InterruptedException
+    private String destroyImpl(String strParam) throws InterruptedException
     {
         Map<String, String> q = magaoidh_agent.parseQuery(strParam);
         String bad = badRequest(strParam, q);
@@ -242,7 +244,7 @@ public class agent extends script.base_script
     }
 
     /** tell from=Holocron to=dele text=... - splits text into 512-char tells (at most 4). */
-    public String tell(String strParam) throws InterruptedException
+    private String tellImpl(String strParam) throws InterruptedException
     {
         Map<String, String> q = magaoidh_agent.parseQuery(strParam);
         String bad = badRequest(strParam, q);
@@ -275,5 +277,153 @@ public class agent extends script.base_script
             chatSendInstantMessage(from, to, text.substring(i, Math.min(text.length(), i + TELL_CHUNK)), "");
         }
         return ok(id, "sent");
+    }
+
+    // Console entry points. Each wraps its implementation so that any exception becomes one
+    // "ERROR <id> internal: ..." line instead of an empty console reply.
+    private static String safeId(String strParam)
+    {
+        if (strParam == null)
+        {
+            return null;
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?:^|&)id=([A-Za-z0-9_-]{1,40})(?:&|$)").matcher(strParam);
+        return m.find() ? m.group(1) : null;
+    }
+
+    private static String internalError(String strParam, Throwable t)
+    {
+        System.err.println("magaoidh.agent: " + t);
+        t.printStackTrace();
+        String msg = String.valueOf(t).replace((char) 10, (char) 32).replace((char) 13, (char) 32);
+        return err(safeId(strParam), "internal: " + (msg.length() > 200 ? msg.substring(0, 200) : msg));
+    }
+
+    public String ping(String strParam) throws InterruptedException
+    {
+        try
+        {
+            return pingImpl(strParam);
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            return internalError(strParam, t);
+        }
+    }
+
+    public String whois(String strParam) throws InterruptedException
+    {
+        try
+        {
+            return whoisImpl(strParam);
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            return internalError(strParam, t);
+        }
+    }
+
+    public String grant(String strParam) throws InterruptedException
+    {
+        try
+        {
+            return grantImpl(strParam);
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            return internalError(strParam, t);
+        }
+    }
+
+    public String act(String strParam) throws InterruptedException
+    {
+        try
+        {
+            return actImpl(strParam);
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            return internalError(strParam, t);
+        }
+    }
+
+    public String spawn(String strParam) throws InterruptedException
+    {
+        try
+        {
+            return spawnImpl(strParam);
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            return internalError(strParam, t);
+        }
+    }
+
+    public String qatool(String strParam) throws InterruptedException
+    {
+        try
+        {
+            return qatoolImpl(strParam);
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            return internalError(strParam, t);
+        }
+    }
+
+    public String destroy(String strParam) throws InterruptedException
+    {
+        try
+        {
+            return destroyImpl(strParam);
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            return internalError(strParam, t);
+        }
+    }
+
+    public String tell(String strParam) throws InterruptedException
+    {
+        try
+        {
+            return tellImpl(strParam);
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            return internalError(strParam, t);
+        }
     }
 }
