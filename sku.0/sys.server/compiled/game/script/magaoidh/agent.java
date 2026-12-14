@@ -5,17 +5,12 @@ import script.library.*;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 
 /**
- * magaoidh agent bridge: console handlers for the OpenClaw dungeon master.
- *
- * Entered with: game any runScript magaoidh.agent <method> <url-encoded query>
- * Each handler gets the query as one String and returns exactly one line,
- * "OK <id> <text>" or "ERROR <id> <reason>". It runs on a random game server with no self,
- * so anything that touches a player goes through messageTo(player, "magaoidhAgentDo", ...)
- * to script.magaoidh.agent_player on the player's authoritative server, which writes the
- * "result" event. Contract: swg-ops docs/nge-agent-bridge-protocol.md.
+ * Agent bridge console handlers: game any runScript magaoidh.agent <method> <url-encoded query>.
+ * Each answers one line, "OK <id> <text>" or "ERROR <id> <reason>". Player verbs go to
+ * magaoidh.agent_player on the player's server, which writes the "result" event.
+ * Contract: swg-ops docs/nge-agent-bridge-protocol.md.
  */
 public class agent extends script.base_script
 {
@@ -23,11 +18,61 @@ public class agent extends script.base_script
     {
     }
 
-    public static final int MAX_QUERY = 2000;
-    public static final int TELL_CHUNK = 512;
-    public static final int TELL_MAX_CHUNKS = 4;
-    public static final int DESTROY_MAX = 50;
-    public static final int EVAL_REPLY_MAX = 1500;
+    public String ping(String q) throws InterruptedException { return handle("ping", q); }
+    public String whois(String q) throws InterruptedException { return handle("whois", q); }
+    public String grant(String q) throws InterruptedException { return handle("grant", q); }
+    public String act(String q) throws InterruptedException { return handle("act", q); }
+    public String spawn(String q) throws InterruptedException { return handle("spawn", q); }
+    public String qatool(String q) throws InterruptedException { return handle("qatool", q); }
+    public String destroy(String q) throws InterruptedException { return handle("destroy", q); }
+    public String tell(String q) throws InterruptedException { return handle("tell", q); }
+    public String eval(String q) throws InterruptedException { return handle("eval", q); }
+
+    // Console context has no self: never call base_class helpers that use getSelf() (messageTo, LOG).
+    private static String handle(String method, String strParam) throws InterruptedException
+    {
+        String id = null;
+        try
+        {
+            dictionary q = magaoidh_agent.parseQuery(strParam);
+            id = q.getString("id");
+            if (id == null || id.isEmpty())
+            {
+                return "ERROR - missing or bad id";
+            }
+            q.put("verb", method);
+            switch (method)
+            {
+                case "ping":
+                    return ok(id, "pong");
+                case "whois":
+                    return doWhois(id, q);
+                case "destroy":
+                    return doDestroy(id, q);
+                case "tell":
+                    return doTell(id, q);
+                case "eval":
+                    if (!magaoidh_agent.str(q, "class").matches("e_[A-Za-z0-9_]{1,40}"))
+                    {
+                        return err(id, "missing or bad class (e_[A-Za-z0-9_]{1,40})");
+                    }
+                    return magaoidh_agent.str(q, "player").isEmpty() ? doEvalHere(id, q) : dispatch(id, q);
+                default:
+                    return dispatch(id, q);
+            }
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            System.err.println("magaoidh.agent: " + t);
+            t.printStackTrace();
+            String msg = String.valueOf(t).replace('\n', ' ').replace('\r', ' ');
+            return err(id == null || id.isEmpty() ? "-" : id, "internal: " + (msg.length() > 200 ? msg.substring(0, 200) : msg));
+        }
+    }
 
     private static String ok(String id, String text)
     {
@@ -36,107 +81,12 @@ public class agent extends script.base_script
 
     private static String err(String id, String reason)
     {
-        return "ERROR " + (id == null ? "-" : id) + " " + reason;
+        return "ERROR " + id + " " + reason;
     }
 
-    /** Validate the raw query and its id. Returns null when fine, else the ERROR line. */
-    private static String badRequest(String strParam, Map<String, String> q)
+    private static String doWhois(String id, dictionary q) throws InterruptedException
     {
-        if (strParam != null && strParam.length() > MAX_QUERY)
-        {
-            return err("-", "query too long");
-        }
-        if (!magaoidh_agent.matches(magaoidh_agent.ID_PATTERN, q.get("id")))
-        {
-            return err("-", "missing or bad id");
-        }
-        return null;
-    }
-
-    /** Look up an online player by first name. Returns the obj_id, or null with reason in why[0]. */
-    private static obj_id onlinePlayer(Map<String, String> q, String[] why) throws InterruptedException
-    {
-        String name = q.get("player");
-        if (name != null)
-        {
-            name = name.trim().toLowerCase();
-        }
-        if (!magaoidh_agent.matches(magaoidh_agent.PLAYER_PATTERN, name))
-        {
-            why[0] = "missing or bad player";
-            return null;
-        }
-        obj_id player = getPlayerIdFromFirstName(name);
-        if (!isIdValid(player))
-        {
-            why[0] = "no such player";
-            return null;
-        }
-        if (!isPlayerConnected(player))
-        {
-            why[0] = "player offline";
-            return null;
-        }
-        q.put("player", name);
-        return player;
-    }
-
-    /** Hand a verb to agent_player on the player's authoritative server. */
-    private static String dispatch(String verb, String strParam) throws InterruptedException
-    {
-        Map<String, String> q = magaoidh_agent.parseQuery(strParam);
-        String bad = badRequest(strParam, q);
-        if (bad != null)
-        {
-            return bad;
-        }
-        String id = q.get("id");
-        String[] why = new String[1];
-        obj_id player = onlinePlayer(q, why);
-        if (player == null)
-        {
-            return err(id, why[0]);
-        }
-        q.put("verb", verb);
-        // remoteMessageTo, not messageTo: messageTo calls getSelf(), and a console handler has no
-        // self (EmptyStackException). The native call needs none and routes to the authoritative server.
-        if (!remoteMessageTo(player, magaoidh_agent.MSG_DO, magaoidh_agent.toDictionary(q).pack(), 0, false, null, null))
-        {
-            return err(id, "messageTo failed");
-        }
-        return ok(id, "accepted");
-    }
-
-    private String pingImpl(String strParam) throws InterruptedException
-    {
-        Map<String, String> q = magaoidh_agent.parseQuery(strParam);
-        String bad = badRequest(strParam, q);
-        if (bad != null)
-        {
-            return bad;
-        }
-        return ok(q.get("id"), "pong");
-    }
-
-    private String whoisImpl(String strParam) throws InterruptedException
-    {
-        Map<String, String> q = magaoidh_agent.parseQuery(strParam);
-        String bad = badRequest(strParam, q);
-        if (bad != null)
-        {
-            return bad;
-        }
-        String id = q.get("id");
-        String name = q.get("player");
-        if (name != null)
-        {
-            name = name.trim().toLowerCase();
-        }
-        if (!magaoidh_agent.matches(magaoidh_agent.PLAYER_PATTERN, name))
-        {
-            return err(id, "missing or bad player");
-        }
-        obj_id player = getPlayerIdFromFirstName(name);
+        obj_id player = getPlayerIdFromFirstName(magaoidh_agent.str(q, "player").toLowerCase());
         if (!isIdValid(player))
         {
             return err(id, "no such player");
@@ -144,338 +94,104 @@ public class agent extends script.base_script
         return ok(id, "oid=" + magaoidh_agent.oidString(player) + " online=" + (isPlayerConnected(player) ? "1" : "0"));
     }
 
-    private String grantImpl(String strParam) throws InterruptedException
+    /** Hand the request to agent_player on the player's authoritative server. */
+    private static String dispatch(String id, dictionary q) throws InterruptedException
     {
-        return dispatch("grant", strParam);
-    }
-
-    private String actImpl(String strParam) throws InterruptedException
-    {
-        return dispatch("act", strParam);
-    }
-
-    private String spawnImpl(String strParam) throws InterruptedException
-    {
-        return dispatch("spawn", strParam);
-    }
-
-    private String qatoolImpl(String strParam) throws InterruptedException
-    {
-        return dispatch("qatool", strParam);
-    }
-
-    /**
-     * destroy oids=1,2,3. destroyObject is cluster-wide in the engine: a proxy forwards to its
-     * authoritative server, and an id not loaded here is flagged deleted in the database and sent
-     * C++DestroySelf. Player characters are refused (playerExists works for unloaded ids); other
-     * checks (structures, ownership) only apply to objects loaded on this server.
-     */
-    private String destroyImpl(String strParam) throws InterruptedException
-    {
-        Map<String, String> q = magaoidh_agent.parseQuery(strParam);
-        String bad = badRequest(strParam, q);
-        if (bad != null)
+        String name = magaoidh_agent.str(q, "player").toLowerCase();
+        obj_id player = getPlayerIdFromFirstName(name);
+        if (!isIdValid(player))
         {
-            return bad;
+            return err(id, "no such player");
         }
-        String id = q.get("id");
-        String list = q.get("oids");
-        if (list == null || list.trim().length() == 0)
+        if (!isPlayerConnected(player))
         {
-            return err(id, "missing oids");
+            return err(id, "player offline");
         }
-        String[] parts = list.split(",");
-        if (parts.length > DESTROY_MAX)
+        q.put("player", name);
+        // remoteMessageTo, not messageTo: messageTo needs a self
+        if (!remoteMessageTo(player, "magaoidhAgentDo", q.pack(), 0, false, null, null))
         {
-            return err(id, "too many oids (max " + DESTROY_MAX + ")");
+            return err(id, "messageTo failed");
         }
+        return ok(id, "accepted");
+    }
+
+    /** Runs on this game server. A player, building or structure is refused; the engine forwards the rest. */
+    private static String doDestroy(String id, dictionary q) throws InterruptedException
+    {
         List<obj_id> targets = new ArrayList<>();
-        for (String p : parts)
+        for (String part : magaoidh_agent.str(q, "oids").split(","))
         {
-            long n;
-            try
-            {
-                n = Long.parseLong(p.trim());
-            }
-            catch (NumberFormatException e)
-            {
-                return err(id, "bad oid " + p.trim());
-            }
+            long n = Long.parseLong(part.trim());
             if (n <= 0)
             {
-                return err(id, "bad oid " + p.trim());
+                return err(id, "bad oid " + part.trim());
             }
             targets.add(getObjIdWithNull(n));
         }
         List<String> destroyed = new ArrayList<>();
-        StringBuilder skipped = new StringBuilder();
+        StringBuilder refused = new StringBuilder();
         for (obj_id t : targets)
         {
-            String why = null;
-            if (playerExists(t) || (exists(t) && isPlayer(t)))
-            {
-                why = "player";
-            }
-            else if (exists(t) && isGameObjectTypeOf(getGameObjectType(t), GOT_building))
-            {
-                why = "building";
-            }
-            else if (exists(t) && hasObjVar(t, "player_structure"))
-            {
-                why = "structure";
-            }
+            String why = playerExists(t) || (exists(t) && isPlayer(t)) ? "player"
+                    : exists(t) && isGameObjectTypeOf(getGameObjectType(t), GOT_building) ? "building"
+                    : exists(t) && hasObjVar(t, "player_structure") ? "structure" : null;
             if (why == null)
             {
-                // the engine returns false for a proxy even though it forwards the destroy
-                destroyObject(t);
+                destroyObject(t); // returns false for a proxy even though it forwards the destroy
                 destroyed.add(magaoidh_agent.oidString(t));
             }
             else
             {
-                skipped.append(' ').append(magaoidh_agent.oidString(t)).append('(').append(why).append(')');
+                refused.append(' ').append(magaoidh_agent.oidString(t)).append('(').append(why).append(')');
             }
         }
-        String detail = "destroy requested for " + destroyed.size() + " object(s)";
-        if (skipped.length() > 0)
-        {
-            detail += "; refused:" + skipped;
-        }
-        magaoidh_agent.writeResult(id, !destroyed.isEmpty() || skipped.length() == 0, null, detail, destroyed);
+        String detail = "destroy requested for " + destroyed.size() + " object(s)" + (refused.length() > 0 ? "; refused:" + refused : "");
+        magaoidh_agent.writeResult(id, !destroyed.isEmpty() || refused.length() == 0, null, detail, destroyed);
         return ok(id, "accepted");
     }
 
-    /**
-     * eval class=e_xxx [player=name] [more keys]. Runs public static String run(obj_id self, dictionary args)
-     * of script.magaoidh.eval.<class>, which the plugin has just compiled into the data dir.
-     * With player: handed to agent_player on the player's authoritative server (self = the player), and the
-     * outcome arrives as the result event. Without player: run here, in console context, with self = null
-     * (no getSelf(): messageTo, LOG and other helpers that need a self throw), answered at once as
-     * "OK <id> <returned text>" or "ERROR <id> <failure>" (one line, newlines as \n, at most EVAL_REPLY_MAX
-     * characters), and also written as a result event.
-     */
-    private String evalImpl(String strParam) throws InterruptedException
+    /** Sends text as tells of at most 512 characters. */
+    private static String doTell(String id, dictionary q) throws InterruptedException
     {
-        Map<String, String> q = magaoidh_agent.parseQuery(strParam);
-        String bad = badRequest(strParam, q);
-        if (bad != null)
+        String from = magaoidh_agent.str(q, "from");
+        String to = magaoidh_agent.str(q, "to");
+        String text = q.getString("text") == null ? "" : q.getString("text");
+        for (int i = 0; i < text.length(); i += 512)
         {
-            return bad;
-        }
-        String id = q.get("id");
-        String cls = q.get("class");
-        if (!magaoidh_agent.matches(magaoidh_agent.EVAL_CLASS_PATTERN, cls))
-        {
-            return err(id, "missing or bad class (e_[A-Za-z0-9_]{1,40})");
-        }
-        if (q.get("player") != null && q.get("player").trim().length() > 0)
-        {
-            return dispatch("eval", strParam);
-        }
-        q.put("verb", "eval");
-        String[] detail = new String[1];
-        boolean done = magaoidh_agent.runEval(cls, null, magaoidh_agent.toDictionary(q), detail);
-        magaoidh_agent.writeResultFitted(id, done, null, detail[0]);
-        String text = magaoidh_agent.oneLine(detail[0], EVAL_REPLY_MAX);
-        return done ? ok(id, text) : err(id, text);
-    }
-
-    /** tell from=Holocron to=dele text=... - splits text into 512-char tells (at most 4). */
-    private String tellImpl(String strParam) throws InterruptedException
-    {
-        Map<String, String> q = magaoidh_agent.parseQuery(strParam);
-        String bad = badRequest(strParam, q);
-        if (bad != null)
-        {
-            return bad;
-        }
-        String id = q.get("id");
-        String from = q.get("from");
-        String to = q.get("to");
-        String text = q.get("text");
-        if (!magaoidh_agent.matches(magaoidh_agent.CHAT_NAME_PATTERN, from))
-        {
-            return err(id, "missing or bad from");
-        }
-        if (!magaoidh_agent.matches(magaoidh_agent.CHAT_NAME_PATTERN, to))
-        {
-            return err(id, "missing or bad to");
-        }
-        if (text == null || text.trim().length() == 0)
-        {
-            return err(id, "missing text");
-        }
-        if (text.length() > TELL_CHUNK * TELL_MAX_CHUNKS)
-        {
-            return err(id, "text too long");
-        }
-        for (int i = 0; i < text.length(); i += TELL_CHUNK)
-        {
-            chatSendInstantMessage(from, to, text.substring(i, Math.min(text.length(), i + TELL_CHUNK)), "");
+            chatSendInstantMessage(from, to, text.substring(i, Math.min(text.length(), i + 512)), "");
         }
         return ok(id, "sent");
     }
 
-    // Console entry points. Each wraps its implementation so that any exception becomes one
-    // "ERROR <id> internal: ..." line instead of an empty console reply.
-    private static String safeId(String strParam)
+    /** Console-context eval (self = null): the outcome is the reply, and a result event. */
+    private static String doEvalHere(String id, dictionary q)
     {
-        if (strParam == null)
-        {
-            return null;
-        }
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?:^|&)id=([A-Za-z0-9_-]{1,40})(?:&|$)").matcher(strParam);
-        return m.find() ? m.group(1) : null;
+        String[] detail = new String[1];
+        boolean done = magaoidh_agent.runEval(magaoidh_agent.str(q, "class"), null, q, detail);
+        magaoidh_agent.writeResult(id, done, null, detail[0], null);
+        String text = oneLine(detail[0], 1500);
+        return done ? ok(id, text) : err(id, text);
     }
 
-    private static String internalError(String strParam, Throwable t)
+    /** \, newline and CR escaped (the plugin unescapes them), other control characters as spaces. */
+    private static String oneLine(String s, int max)
     {
-        System.err.println("magaoidh.agent: " + t);
-        t.printStackTrace();
-        String msg = String.valueOf(t).replace((char) 10, (char) 32).replace((char) 13, (char) 32);
-        return err(safeId(strParam), "internal: " + (msg.length() > 200 ? msg.substring(0, 200) : msg));
-    }
-
-    public String ping(String strParam) throws InterruptedException
-    {
-        try
+        StringBuilder sb = new StringBuilder();
+        for (char c : s.toCharArray())
         {
-            return pingImpl(strParam);
+            if (sb.length() >= max)
+            {
+                return sb + " ...(cut)";
+            }
+            switch (c)
+            {
+                case '\\': sb.append("\\\\"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                default: sb.append(c < 0x20 && c != '\t' ? ' ' : c);
+            }
         }
-        catch (InterruptedException e)
-        {
-            throw e;
-        }
-        catch (Throwable t)
-        {
-            return internalError(strParam, t);
-        }
-    }
-
-    public String whois(String strParam) throws InterruptedException
-    {
-        try
-        {
-            return whoisImpl(strParam);
-        }
-        catch (InterruptedException e)
-        {
-            throw e;
-        }
-        catch (Throwable t)
-        {
-            return internalError(strParam, t);
-        }
-    }
-
-    public String grant(String strParam) throws InterruptedException
-    {
-        try
-        {
-            return grantImpl(strParam);
-        }
-        catch (InterruptedException e)
-        {
-            throw e;
-        }
-        catch (Throwable t)
-        {
-            return internalError(strParam, t);
-        }
-    }
-
-    public String act(String strParam) throws InterruptedException
-    {
-        try
-        {
-            return actImpl(strParam);
-        }
-        catch (InterruptedException e)
-        {
-            throw e;
-        }
-        catch (Throwable t)
-        {
-            return internalError(strParam, t);
-        }
-    }
-
-    public String spawn(String strParam) throws InterruptedException
-    {
-        try
-        {
-            return spawnImpl(strParam);
-        }
-        catch (InterruptedException e)
-        {
-            throw e;
-        }
-        catch (Throwable t)
-        {
-            return internalError(strParam, t);
-        }
-    }
-
-    public String qatool(String strParam) throws InterruptedException
-    {
-        try
-        {
-            return qatoolImpl(strParam);
-        }
-        catch (InterruptedException e)
-        {
-            throw e;
-        }
-        catch (Throwable t)
-        {
-            return internalError(strParam, t);
-        }
-    }
-
-    public String destroy(String strParam) throws InterruptedException
-    {
-        try
-        {
-            return destroyImpl(strParam);
-        }
-        catch (InterruptedException e)
-        {
-            throw e;
-        }
-        catch (Throwable t)
-        {
-            return internalError(strParam, t);
-        }
-    }
-
-    public String tell(String strParam) throws InterruptedException
-    {
-        try
-        {
-            return tellImpl(strParam);
-        }
-        catch (InterruptedException e)
-        {
-            throw e;
-        }
-        catch (Throwable t)
-        {
-            return internalError(strParam, t);
-        }
-    }
-
-    public String eval(String strParam) throws InterruptedException
-    {
-        try
-        {
-            return evalImpl(strParam);
-        }
-        catch (InterruptedException e)
-        {
-            throw e;
-        }
-        catch (Throwable t)
-        {
-            return internalError(strParam, t);
-        }
+        return sb.toString();
     }
 }
