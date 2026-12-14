@@ -27,6 +27,7 @@ public class agent extends script.base_script
     public static final int TELL_CHUNK = 512;
     public static final int TELL_MAX_CHUNKS = 4;
     public static final int DESTROY_MAX = 50;
+    public static final int EVAL_REPLY_MAX = 1500;
 
     private static String ok(String id, String text)
     {
@@ -243,6 +244,41 @@ public class agent extends script.base_script
         return ok(id, "accepted");
     }
 
+    /**
+     * eval class=e_xxx [player=name] [more keys]. Runs public static String run(obj_id self, dictionary args)
+     * of script.magaoidh.eval.<class>, which the plugin has just compiled into the data dir.
+     * With player: handed to agent_player on the player's authoritative server (self = the player), and the
+     * outcome arrives as the result event. Without player: run here, in console context, with self = null
+     * (no getSelf(): messageTo, LOG and other helpers that need a self throw), answered at once as
+     * "OK <id> <returned text>" or "ERROR <id> <failure>" (one line, newlines as \n, at most EVAL_REPLY_MAX
+     * characters), and also written as a result event.
+     */
+    private String evalImpl(String strParam) throws InterruptedException
+    {
+        Map<String, String> q = magaoidh_agent.parseQuery(strParam);
+        String bad = badRequest(strParam, q);
+        if (bad != null)
+        {
+            return bad;
+        }
+        String id = q.get("id");
+        String cls = q.get("class");
+        if (!magaoidh_agent.matches(magaoidh_agent.EVAL_CLASS_PATTERN, cls))
+        {
+            return err(id, "missing or bad class (e_[A-Za-z0-9_]{1,40})");
+        }
+        if (q.get("player") != null && q.get("player").trim().length() > 0)
+        {
+            return dispatch("eval", strParam);
+        }
+        q.put("verb", "eval");
+        String[] detail = new String[1];
+        boolean done = magaoidh_agent.runEval(cls, null, magaoidh_agent.toDictionary(q), detail);
+        magaoidh_agent.writeResultFitted(id, done, null, detail[0]);
+        String text = magaoidh_agent.oneLine(detail[0], EVAL_REPLY_MAX);
+        return done ? ok(id, text) : err(id, text);
+    }
+
     /** tell from=Holocron to=dele text=... - splits text into 512-char tells (at most 4). */
     private String tellImpl(String strParam) throws InterruptedException
     {
@@ -416,6 +452,22 @@ public class agent extends script.base_script
         try
         {
             return tellImpl(strParam);
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            return internalError(strParam, t);
+        }
+    }
+
+    public String eval(String strParam) throws InterruptedException
+    {
+        try
+        {
+            return evalImpl(strParam);
         }
         catch (InterruptedException e)
         {
