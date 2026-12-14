@@ -109,6 +109,13 @@ public class agent_player extends script.base_script
                 ok = doQatool(self, params, detail);
                 objects = null;
             }
+            else if ("eval".equals(verb))
+            {
+                // script.magaoidh.eval.<class>.run(self, params); its text can be longer than writeResult keeps
+                ok = magaoidh_agent.runEval(str(params, "class"), self, params, detail);
+                magaoidh_agent.writeResultFitted(id, ok, player, detail[0]);
+                return SCRIPT_CONTINUE;
+            }
             else
             {
                 ok = false;
