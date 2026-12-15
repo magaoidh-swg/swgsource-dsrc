@@ -22,6 +22,13 @@ public class gm_bridge extends script.base_script
     public String whois(String q) throws InterruptedException { return handle("whois", q); }
     public String inspect(String q) throws InterruptedException { return handle("inspect", q); }
     public String quest(String q) throws InterruptedException { return handle("quest", q); }
+    public String faction(String q) throws InterruptedException { return handle("faction", q); }
+    public String badge(String q) throws InterruptedException { return handle("badge", q); }
+    public String collection(String q) throws InterruptedException { return handle("collection", q); }
+    public String objvar(String q) throws InterruptedException { return handle("objvar", q); }
+    public String inventory(String q) throws InterruptedException { return handle("inventory", q); }
+    public String lots(String q) throws InterruptedException { return handle("lots", q); }
+    public String broadcast(String q) throws InterruptedException { return handle("broadcast", q); }
     public String grant(String q) throws InterruptedException { return handle("grant", q); }
     public String act(String q) throws InterruptedException { return handle("act", q); }
     public String spawn(String q) throws InterruptedException { return handle("spawn", q); }
@@ -53,6 +60,20 @@ public class gm_bridge extends script.base_script
                     return doDestroy(id, q);
                 case "tell":
                     return doTell(id, q);
+                case "broadcast":
+                    // galaxy-wide needs no player; planet and area go to the named player's server
+                    if (gm_bridge_lib.str(q, "scope").equals("galaxy"))
+                    {
+                        String text = gm_bridge_lib.str(q, "text");
+                        if (text.isEmpty() || text.length() > 400)
+                        {
+                            return err(id, "text: 1 to 400 characters");
+                        }
+                        sendSystemMessageGalaxyTestingOnly(text);
+                        gm_bridge_lib.writeResult(id, true, null, "broadcast to the galaxy", null);
+                        return ok(id, "accepted");
+                    }
+                    return dispatch(id, q);
                 case "eval":
                     if (!"true".equalsIgnoreCase(getConfigSetting("GameServer", "gmBridgeEval")))
                     {
