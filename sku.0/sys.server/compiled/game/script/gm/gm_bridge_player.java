@@ -380,8 +380,26 @@ public class gm_bridge_player extends script.base_script
                     detail[0] = state + " (only an active quest can be completed)";
                     return false;
                 }
-                int result = questCompleteQuest(questId, self);
-                detail[0] = (result == 0 ? "completed quest " : "complete refused (code " + result + ") for quest ") + name;
+                // Finish the tasks, not only the quest: the follow-on quest (GRANT_QUEST_ON_COMPLETE) and the
+                // signals hang on the tasks, and fire from OnTaskCompleted. Completing a task can activate the next.
+                int tasks = 0;
+                for (int pass = 0; pass < 16 && questIsQuestActive(questId, self); ++pass)
+                {
+                    int before = tasks;
+                    for (int task = 0; task < 16; ++task)
+                    {
+                        if (questIsTaskActive(questId, task, self) && questCompleteTask(questId, task, self) == 0)
+                        {
+                            ++tasks;
+                        }
+                    }
+                    if (tasks == before)
+                    {
+                        break;
+                    }
+                }
+                int result = questIsQuestActive(questId, self) ? questCompleteQuest(questId, self) : 0;
+                detail[0] = (result == 0 ? "completed quest " : "complete refused (code " + result + ") for quest ") + name + " (" + tasks + " task(s) completed)";
                 return result == 0;
             }
             case "clear":
