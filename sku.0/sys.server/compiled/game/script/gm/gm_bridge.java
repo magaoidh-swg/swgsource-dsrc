@@ -1,4 +1,4 @@
-package script.magaoidh;
+package script.gm;
 
 import script.*;
 import script.library.*;
@@ -7,19 +7,21 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Agent bridge console handlers: game any runScript magaoidh.agent <method> <url-encoded query>.
+ * GM bridge console handlers: game any runScript gm.gm_bridge <method> <url-encoded query>.
  * Each answers one line, "OK <id> <text>" or "ERROR <id> <reason>". Player verbs go to
- * magaoidh.agent_player on the player's server, which writes the "result" event.
- * Contract: swg-ops docs/nge-agent-bridge-protocol.md.
+ * gm.gm_bridge_player on the player's server, which writes the "result" event.
+ * Contract: swg-mcp docs/protocol.md.
  */
-public class agent extends script.base_script
+public class gm_bridge extends script.base_script
 {
-    public agent()
+    public gm_bridge()
     {
     }
 
     public String ping(String q) throws InterruptedException { return handle("ping", q); }
     public String whois(String q) throws InterruptedException { return handle("whois", q); }
+    public String inspect(String q) throws InterruptedException { return handle("inspect", q); }
+    public String quest(String q) throws InterruptedException { return handle("quest", q); }
     public String grant(String q) throws InterruptedException { return handle("grant", q); }
     public String act(String q) throws InterruptedException { return handle("act", q); }
     public String spawn(String q) throws InterruptedException { return handle("spawn", q); }
@@ -34,7 +36,7 @@ public class agent extends script.base_script
         String id = null;
         try
         {
-            dictionary q = magaoidh_agent.parseQuery(strParam);
+            dictionary q = gm_bridge_lib.parseQuery(strParam);
             id = q.getString("id");
             if (id == null || id.isEmpty())
             {
@@ -52,11 +54,15 @@ public class agent extends script.base_script
                 case "tell":
                     return doTell(id, q);
                 case "eval":
-                    if (!magaoidh_agent.str(q, "class").matches("e_[A-Za-z0-9_]{1,40}"))
+                    if (!"true".equalsIgnoreCase(getConfigSetting("GameServer", "gmBridgeEval")))
+                    {
+                        return err(id, "eval is off ([GameServer] gmBridgeEval=true turns it on)");
+                    }
+                    if (!gm_bridge_lib.str(q, "class").matches("e_[A-Za-z0-9_]{1,40}"))
                     {
                         return err(id, "missing or bad class (e_[A-Za-z0-9_]{1,40})");
                     }
-                    return magaoidh_agent.str(q, "player").isEmpty() ? doEvalHere(id, q) : dispatch(id, q);
+                    return gm_bridge_lib.str(q, "player").isEmpty() ? doEvalHere(id, q) : dispatch(id, q);
                 default:
                     return dispatch(id, q);
             }
@@ -67,7 +73,7 @@ public class agent extends script.base_script
         }
         catch (Throwable t)
         {
-            System.err.println("magaoidh.agent: " + t);
+            System.err.println("gm.gm_bridge: " + t);
             t.printStackTrace();
             String msg = String.valueOf(t).replace('\n', ' ').replace('\r', ' ');
             return err(id == null || id.isEmpty() ? "-" : id, "internal: " + (msg.length() > 200 ? msg.substring(0, 200) : msg));
@@ -86,18 +92,18 @@ public class agent extends script.base_script
 
     private static String doWhois(String id, dictionary q) throws InterruptedException
     {
-        obj_id player = getPlayerIdFromFirstName(magaoidh_agent.str(q, "player").toLowerCase());
+        obj_id player = getPlayerIdFromFirstName(gm_bridge_lib.str(q, "player").toLowerCase());
         if (!isIdValid(player))
         {
             return err(id, "no such player");
         }
-        return ok(id, "oid=" + magaoidh_agent.oidString(player) + " online=" + (isPlayerConnected(player) ? "1" : "0"));
+        return ok(id, "oid=" + gm_bridge_lib.oidString(player) + " online=" + (isPlayerConnected(player) ? "1" : "0"));
     }
 
-    /** Hand the request to agent_player on the player's authoritative server. */
+    /** Hand the request to gm_bridge_player on the player's authoritative server. */
     private static String dispatch(String id, dictionary q) throws InterruptedException
     {
-        String name = magaoidh_agent.str(q, "player").toLowerCase();
+        String name = gm_bridge_lib.str(q, "player").toLowerCase();
         obj_id player = getPlayerIdFromFirstName(name);
         if (!isIdValid(player))
         {
@@ -109,7 +115,7 @@ public class agent extends script.base_script
         }
         q.put("player", name);
         // remoteMessageTo, not messageTo: messageTo needs a self
-        if (!remoteMessageTo(player, "magaoidhAgentDo", q.pack(), 0, false, null, null))
+        if (!remoteMessageTo(player, "gmBridgeDo", q.pack(), 0, false, null, null))
         {
             return err(id, "messageTo failed");
         }
@@ -120,7 +126,7 @@ public class agent extends script.base_script
     private static String doDestroy(String id, dictionary q) throws InterruptedException
     {
         List<obj_id> targets = new ArrayList<>();
-        for (String part : magaoidh_agent.str(q, "oids").split(","))
+        for (String part : gm_bridge_lib.str(q, "oids").split(","))
         {
             long n = Long.parseLong(part.trim());
             if (n <= 0)
@@ -139,23 +145,23 @@ public class agent extends script.base_script
             if (why == null)
             {
                 destroyObject(t); // returns false for a proxy even though it forwards the destroy
-                destroyed.add(magaoidh_agent.oidString(t));
+                destroyed.add(gm_bridge_lib.oidString(t));
             }
             else
             {
-                refused.append(' ').append(magaoidh_agent.oidString(t)).append('(').append(why).append(')');
+                refused.append(' ').append(gm_bridge_lib.oidString(t)).append('(').append(why).append(')');
             }
         }
         String detail = "destroy requested for " + destroyed.size() + " object(s)" + (refused.length() > 0 ? "; refused:" + refused : "");
-        magaoidh_agent.writeResult(id, !destroyed.isEmpty() || refused.length() == 0, null, detail, destroyed);
+        gm_bridge_lib.writeResult(id, !destroyed.isEmpty() || refused.length() == 0, null, detail, destroyed);
         return ok(id, "accepted");
     }
 
     /** Sends text as tells of at most 512 characters. */
     private static String doTell(String id, dictionary q) throws InterruptedException
     {
-        String from = magaoidh_agent.str(q, "from");
-        String to = magaoidh_agent.str(q, "to");
+        String from = gm_bridge_lib.str(q, "from");
+        String to = gm_bridge_lib.str(q, "to");
         String text = q.getString("text") == null ? "" : q.getString("text");
         for (int i = 0; i < text.length(); i += 512)
         {
@@ -168,8 +174,8 @@ public class agent extends script.base_script
     private static String doEvalHere(String id, dictionary q)
     {
         String[] detail = new String[1];
-        boolean done = magaoidh_agent.runEval(magaoidh_agent.str(q, "class"), null, q, detail);
-        magaoidh_agent.writeResult(id, done, null, detail[0], null);
+        boolean done = gm_bridge_lib.runEval(gm_bridge_lib.str(q, "class"), null, q, detail);
+        gm_bridge_lib.writeResult(id, done, null, detail[0], null);
         String text = oneLine(detail[0], 1500);
         return done ? ok(id, text) : err(id, text);
     }

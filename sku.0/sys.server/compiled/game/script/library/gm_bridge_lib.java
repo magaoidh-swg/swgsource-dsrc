@@ -11,14 +11,14 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 
-/** Agent bridge helpers for magaoidh.agent and magaoidh.agent_player. Contract: swg-ops docs/nge-agent-bridge-protocol.md. */
-public class magaoidh_agent extends script.base_script
+/** GM bridge helpers for gm.gm_bridge and gm.gm_bridge_player. Contract: swg-mcp docs/protocol.md. */
+public class gm_bridge_lib extends script.base_script
 {
-    public magaoidh_agent()
+    public gm_bridge_lib()
     {
     }
 
-    public static final String EVENTS_FILE = "/swg-main/exe/linux/logs/agent-events.jsonl";
+    public static final String EVENTS_FILE = "/swg-main/exe/linux/logs/gm-bridge-events.jsonl";
     public static final int DETAIL_MAX = 3000;
     private static final Object EVENTS_LOCK = new Object();
 
@@ -100,7 +100,7 @@ public class magaoidh_agent extends script.base_script
             }
             catch (Exception e)
             {
-                System.err.println("magaoidh_agent: cannot write " + EVENTS_FILE + ": " + e);
+                System.err.println("gm_bridge_lib: cannot write " + EVENTS_FILE + ": " + e);
             }
         }
     }
@@ -136,13 +136,13 @@ public class magaoidh_agent extends script.base_script
     }
 
     /**
-     * Run public static String run(obj_id self, dictionary args) of script.magaoidh.eval.<cls>; self is null in
+     * Run public static String run(obj_id self, dictionary args) of script.gm.eval.<cls>; self is null in
      * console context. Every eval has a fresh class name; its loader is dropped again afterwards.
      * Returns ok; detail[0] is the returned text or the failure.
      */
     public static boolean runEval(String cls, obj_id self, dictionary args, String[] detail)
     {
-        String name = "script.magaoidh.eval." + cls;
+        String name = "script.gm.eval." + cls;
         try
         {
             script.script_class_loader loader = script.script_class_loader.getClassLoader(name);

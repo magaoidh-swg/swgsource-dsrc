@@ -1321,10 +1321,11 @@ public class base_player extends script.base_script
     }
     public int OnLogin(obj_id self) throws InterruptedException
     {
-        // magaoidh agent bridge: login/logout events and the agent's verbs
-        if (!hasScript(self, "magaoidh.agent_player"))
+        // gm bridge: login/logout events and the game-master verbs
+        if (!hasScript(self, "gm.gm_bridge_player"))
         {
-            attachScript(self, "magaoidh.agent_player");
+            detachScript(self, "magaoidh.agent_player"); // its old name
+            attachScript(self, "gm.gm_bridge_player");
         }
         obj_id[] atmosphericItems = getInventoryAndEquipment(self);
         if (atmosphericItems != null)
