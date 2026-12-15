@@ -11,7 +11,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 
-/** GM bridge helpers for gm.gm_bridge and gm.gm_bridge_player. Contract: swg-mcp docs/protocol.md. */
+/** GM bridge helpers for gm.gm_bridge and gm.gm_bridge_player. Contract: swg-mcp docs/design/gm-bridge-protocol.md. */
 public class gm_bridge_lib extends script.base_script
 {
     public gm_bridge_lib()

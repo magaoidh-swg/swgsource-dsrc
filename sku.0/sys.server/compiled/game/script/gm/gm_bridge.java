@@ -10,7 +10,7 @@ import java.util.List;
  * GM bridge console handlers: game any runScript gm.gm_bridge <method> <url-encoded query>.
  * Each answers one line, "OK <id> <text>" or "ERROR <id> <reason>". Player verbs go to
  * gm.gm_bridge_player on the player's server, which writes the "result" event.
- * Contract: swg-mcp docs/protocol.md.
+ * Contract: swg-mcp docs/design/gm-bridge-protocol.md.
  */
 public class gm_bridge extends script.base_script
 {
