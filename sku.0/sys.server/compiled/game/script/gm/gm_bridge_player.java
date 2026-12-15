@@ -79,6 +79,27 @@ public class gm_bridge_player extends script.base_script
                 case "quest":
                     ok = doQuest(self, p, detail);
                     break;
+                case "faction":
+                    ok = doFaction(self, p, detail);
+                    break;
+                case "badge":
+                    ok = doBadge(self, p, detail);
+                    break;
+                case "collection":
+                    ok = doCollection(self, p, detail);
+                    break;
+                case "objvar":
+                    ok = doObjvar(self, p, detail);
+                    break;
+                case "inventory":
+                    ok = doInventory(self, detail);
+                    break;
+                case "lots":
+                    ok = doLots(self, p, detail);
+                    break;
+                case "broadcast":
+                    ok = doBroadcast(self, p, detail);
+                    break;
                 case "spawn":
                     ok = doSpawn(self, p, detail, objects);
                     break;
@@ -235,6 +256,34 @@ public class gm_bridge_player extends script.base_script
             }
             case "revoke_skills":
                 return revokeSkills(self, gm_bridge_lib.str(p, "prefixes"), detail);
+            case "kill": // gm.cmd cmdKillPlayer
+                if (isDead(self))
+                {
+                    detail[0] = "already dead";
+                    return true;
+                }
+                setPosture(self, POSTURE_INCAPACITATED);
+                pclib.coupDeGrace(self, self, true, true);
+                detail[0] = "killed";
+                return true;
+            case "freeze":
+            case "unfreeze": // gm.cmd cmdFreezePlayer
+                setState(self, STATE_FROZEN, action.equals("freeze"));
+                detail[0] = action.equals("freeze") ? "frozen (cannot move until unfreeze)" : "unfrozen";
+                return true;
+            case "invulnerable":
+            case "vulnerable": // gm.cmd cmdInvulnerable
+                if (action.equals("invulnerable"))
+                {
+                    setObjVar(self, "invulnerable", 1);
+                }
+                else
+                {
+                    removeObjVar(self, "invulnerable");
+                }
+                setInvulnerable(self, action.equals("invulnerable"));
+                detail[0] = action.equals("invulnerable") ? "invulnerable on" : "invulnerable off";
+                return true;
             case "clearbuffs":
                 detail[0] = buff.removeAllBuffs(self) ? "buffs cleared" : "no buffs removed";
                 return true;
@@ -319,8 +368,32 @@ public class gm_bridge_player extends script.base_script
                 + " scene=" + getCurrentSceneName() + " x=" + (int)here.x + " y=" + (int)here.y + " z=" + (int)here.z + " indoors=" + isIdValid(here.cell)
                 + " cash=" + getCashBalance(self) + " bank=" + getBankBalance(self)
                 + " skills=" + (skills == null ? 0 : skills.length)
-                + " quests_active=" + (active == null ? 0 : active.length) + " quests_completed=" + (completed == null ? 0 : completed.length);
+                + " quests_active=" + (active == null ? 0 : active.length) + " quests_completed=" + (completed == null ? 0 : completed.length)
+                + " god=" + isGod(self) + " admin=" + inAdminTable(self);
         return true;
+    }
+
+    /**
+     * Whether the account is listed in the server's admin table. Not base_class.isInAdminTable: that
+     * answers true for everyone while adminGodToAll is on.
+     */
+    private static boolean inAdminTable(obj_id self) throws InterruptedException
+    {
+        String table = getConfigSetting("ConnectionServer", "adminAccountDataTable");
+        String account = getPlayerAccountUsername(self);
+        if (table == null || !table.startsWith("datatables/") || account == null || account.isEmpty())
+        {
+            return false;
+        }
+        String[] admins = dataTableGetStringColumn(table, "AdminAccounts");
+        for (String admin : admins == null ? new String[0] : admins)
+        {
+            if (account.equalsIgnoreCase(admin))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Ground quests, as the QA quest tool does them: list, status, grant, complete (an active quest), clear. */
@@ -410,6 +483,284 @@ public class gm_bridge_player extends script.base_script
                 detail[0] = "unknown action " + action;
                 return false;
         }
+    }
+
+    /** Faction, as gm.cmd cmdSetFaction and cmdSetFactionStanding do it for a player. Rebel, Imperial or neutral only. */
+    private static boolean doFaction(obj_id self, dictionary p, String[] detail) throws InterruptedException
+    {
+        String action = gm_bridge_lib.str(p, "action");
+        if (action.equals("get"))
+        {
+            detail[0] = "faction=" + factions.getFaction(self) + " rebel_standing=" + (int)factions.getFactionStanding(self, factions.FACTION_REBEL)
+                    + " imperial_standing=" + (int)factions.getFactionStanding(self, factions.FACTION_IMPERIAL);
+            return true;
+        }
+        String faction = gm_bridge_lib.str(p, "faction");
+        boolean aligned = faction.equals(factions.FACTION_REBEL) || faction.equals(factions.FACTION_IMPERIAL);
+        if (action.equals("set"))
+        {
+            if (faction.equals("neutral"))
+            {
+                pvpMakeNeutral(self);
+                detail[0] = "faction set to neutral";
+                return true;
+            }
+            if (!aligned)
+            {
+                detail[0] = "faction must be Rebel, Imperial or neutral";
+                return false;
+            }
+            int pvpFaction = dataTableGetInt(factions.FACTION_TABLE, factions.getFactionNumber(faction), "pvpFaction");
+            if (pvpFaction == 0 || pvpFaction == factions.AD_HOC_FACTION)
+            {
+                detail[0] = "no pvp faction for " + faction;
+                return false;
+            }
+            pvpSetAlignedFaction(self, pvpFaction);
+            String status = gm_bridge_lib.str(p, "status");
+            if (status.equals("declared"))
+            {
+                pvpMakeDeclared(self);
+            }
+            else if (status.equals("onleave"))
+            {
+                pvpMakeOnLeave(self);
+            }
+            else
+            {
+                status = "covert";
+                pvpMakeCovert(self);
+            }
+            detail[0] = "faction set to " + faction + " (" + status + ")";
+            return true;
+        }
+        if (action.equals("standing"))
+        {
+            if (!aligned)
+            {
+                detail[0] = "faction must be Rebel or Imperial";
+                return false;
+            }
+            factions.setFactionStanding(self, faction, gm_bridge_lib.num(p, "value", 0, -5000, 5000));
+            detail[0] = faction + " standing is now " + (int)factions.getFactionStanding(self, faction);
+            return true;
+        }
+        detail[0] = "unknown action " + action;
+        return false;
+    }
+
+    /** Badges are collection slots: has, grant, revoke by slot name. An unknown name is refused before any change. */
+    private static boolean doBadge(obj_id self, dictionary p, String[] detail) throws InterruptedException
+    {
+        String action = gm_bridge_lib.str(p, "action");
+        String name = gm_bridge_lib.str(p, "name");
+        if (name.isEmpty() || getCollectionSlotInfo(name) == null)
+        {
+            detail[0] = "unknown badge '" + name + "'";
+            return false;
+        }
+        boolean has = badge.hasBadge(self, name);
+        switch (action)
+        {
+            case "has":
+                detail[0] = "badge " + name + " held=" + has;
+                return true;
+            case "grant":
+                if (has)
+                {
+                    detail[0] = "already has badge " + name;
+                    return true;
+                }
+                detail[0] = (badge.grantBadge(self, name) ? "granted badge " : "badge grant failed ") + name;
+                return badge.hasBadge(self, name);
+            case "revoke":
+                if (!has)
+                {
+                    detail[0] = "does not have badge " + name;
+                    return true;
+                }
+                badge.revokeBadge(self, name, true);
+                detail[0] = (badge.hasBadge(self, name) ? "badge revoke failed " : "revoked badge ") + name;
+                return !badge.hasBadge(self, name);
+            default:
+                detail[0] = "unknown action " + action;
+                return false;
+        }
+    }
+
+    /** Collections: a collection's slots and which are done, one slot's value, or add to a slot. */
+    private static boolean doCollection(obj_id self, dictionary p, String[] detail) throws InterruptedException
+    {
+        String action = gm_bridge_lib.str(p, "action");
+        String name = gm_bridge_lib.str(p, "name");
+        if (action.equals("status"))
+        {
+            String[] slots = name.isEmpty() ? null : getAllCollectionSlotsInCollection(name);
+            if (slots == null || slots.length == 0)
+            {
+                detail[0] = "unknown collection '" + name + "'";
+                return false;
+            }
+            StringBuilder sb = new StringBuilder();
+            int done = 0;
+            for (String slot : slots)
+            {
+                boolean complete = hasCompletedCollectionSlot(self, slot);
+                done += complete ? 1 : 0;
+                sb.append(' ').append(slot).append(complete ? "=done" : "=" + getCollectionSlotValue(self, slot));
+            }
+            detail[0] = "collection " + name + " " + done + "/" + slots.length + ":" + sb;
+            return true;
+        }
+        if (name.isEmpty() || getCollectionSlotInfo(name) == null)
+        {
+            detail[0] = "unknown collection slot '" + name + "'";
+            return false;
+        }
+        if (action.equals("slot"))
+        {
+            detail[0] = "slot " + name + " value=" + getCollectionSlotValue(self, name) + " complete=" + hasCompletedCollectionSlot(self, name);
+            return true;
+        }
+        if (action.equals("add"))
+        {
+            int count = gm_bridge_lib.num(p, "count", 1, 1, 1000);
+            boolean changed = modifyCollectionSlotValue(self, name, count);
+            detail[0] = (changed ? "added " + count + " to slot " : "slot not changed ") + name + " (value=" + getCollectionSlotValue(self, name) + " complete=" + hasCompletedCollectionSlot(self, name) + ")";
+            return changed;
+        }
+        detail[0] = "unknown action " + action;
+        return false;
+    }
+
+    /** Object variables on the player: get, list (by prefix), set (int, float or string), remove. */
+    private static boolean doObjvar(obj_id self, dictionary p, String[] detail) throws InterruptedException
+    {
+        String action = gm_bridge_lib.str(p, "action");
+        String name = gm_bridge_lib.str(p, "name");
+        if (action.equals("list"))
+        {
+            String packed = name.isEmpty() ? getPackedObjvars(self) : getPackedObjvars(self, name);
+            detail[0] = "objvars" + (name.isEmpty() ? "" : " under " + name) + ": " + (packed == null || packed.isEmpty() ? "(none)" : packed);
+            return true;
+        }
+        if (!name.matches("[A-Za-z0-9_.]{1,100}"))
+        {
+            detail[0] = "name: letters, digits, _ and . (1 to 100)";
+            return false;
+        }
+        switch (action)
+        {
+            case "get":
+            {
+                obj_var value = hasObjVar(self, name) ? getObjVar(self, name) : null;
+                detail[0] = value == null ? "objvar " + name + " is not set" : "objvar " + name + " = " + String.valueOf(value.getData());
+                return true;
+            }
+            case "set":
+            {
+                String type = gm_bridge_lib.str(p, "type");
+                String value = p.getString("value") == null ? "" : p.getString("value");
+                boolean done;
+                if (type.equals("int"))
+                {
+                    done = setObjVar(self, name, Integer.parseInt(value.trim()));
+                }
+                else if (type.equals("float"))
+                {
+                    done = setObjVar(self, name, Float.parseFloat(value.trim()));
+                }
+                else if (type.equals("string") && value.length() <= 500)
+                {
+                    done = setObjVar(self, name, value);
+                }
+                else
+                {
+                    detail[0] = "type must be int, float or string (at most 500 characters)";
+                    return false;
+                }
+                detail[0] = (done ? "set objvar " : "objvar set failed ") + name;
+                return done;
+            }
+            case "remove":
+                if (!hasObjVar(self, name))
+                {
+                    detail[0] = "objvar " + name + " is not set";
+                    return true;
+                }
+                removeObjVar(self, name);
+                detail[0] = "removed objvar " + name;
+                return !hasObjVar(self, name);
+            default:
+                detail[0] = "unknown action " + action;
+                return false;
+        }
+    }
+
+    /** What is in the inventory: object id and static item name or template, up to 60. */
+    private static boolean doInventory(obj_id self, String[] detail) throws InterruptedException
+    {
+        obj_id inv = utils.getInventoryContainer(self);
+        obj_id[] items = isIdValid(inv) ? getContents(inv) : null;
+        if (items == null)
+        {
+            detail[0] = "no inventory";
+            return false;
+        }
+        StringBuilder sb = new StringBuilder("inventory " + items.length + " item(s):");
+        for (int i = 0; i < items.length && i < 60; ++i)
+        {
+            String name = getStaticItemName(items[i]);
+            sb.append(' ').append(gm_bridge_lib.oidString(items[i])).append('=').append(name == null || name.isEmpty() ? getTemplateName(items[i]) : name);
+        }
+        detail[0] = sb.toString() + (items.length > 60 ? " (first 60)" : "");
+        return true;
+    }
+
+    /** Housing lots for the account: read, or adjust by delta (gm.cmd cmdAdjustLotCount). */
+    private static boolean doLots(obj_id self, dictionary p, String[] detail) throws InterruptedException
+    {
+        obj_id playerObject = getPlayerObject(self);
+        int delta = gm_bridge_lib.num(p, "delta", 0, -50, 50);
+        if (delta != 0)
+        {
+            adjustLotCount(playerObject, delta);
+        }
+        detail[0] = "lots used=" + getAccountNumLots(playerObject) + (delta != 0 ? " (adjusted by " + delta + ")" : "");
+        return true;
+    }
+
+    /** A system message to the player's planet, or to players within range of them (at most 256 m). */
+    private static boolean doBroadcast(obj_id self, dictionary p, String[] detail) throws InterruptedException
+    {
+        String scope = gm_bridge_lib.str(p, "scope");
+        String text = gm_bridge_lib.str(p, "text");
+        if (text.isEmpty() || text.length() > 400)
+        {
+            detail[0] = "text: 1 to 400 characters";
+            return false;
+        }
+        if (scope.equals("planet"))
+        {
+            sendSystemMessagePlanetTestingOnly(text);
+            detail[0] = "broadcast to " + getCurrentSceneName();
+            return true;
+        }
+        if (scope.equals("area"))
+        {
+            int range = gm_bridge_lib.num(p, "range", 64, 1, 256);
+            obj_id[] players = getAllPlayers(getLocation(self), (float)range);
+            int count = 0;
+            for (obj_id player : players == null ? new obj_id[0] : players)
+            {
+                sendSystemMessageTestingOnly(player, text);
+                ++count;
+            }
+            detail[0] = "broadcast to " + count + " player(s) within " + range + " m";
+            return true;
+        }
+        detail[0] = "scope must be galaxy, planet or area";
+        return false;
     }
 
     private boolean doSpawn(obj_id self, dictionary p, String[] detail, List<String> objects) throws InterruptedException
