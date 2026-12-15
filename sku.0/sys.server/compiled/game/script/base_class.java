@@ -3720,7 +3720,7 @@ public class base_class
     {
         _chatSendInstantMessage(getName (getSelf()), to, localizedMessageText, outOfBand);
     }
-    // magaoidh agent bridge: send a tell from any chat name (console handlers have no self)
+    // gm bridge: send a tell from any chat name (console handlers have no self)
     public static void chatSendInstantMessage(String from, String to, String localizedMessageText, String outOfBand)
     {
         _chatSendInstantMessage(from, to, localizedMessageText, outOfBand);
