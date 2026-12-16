@@ -1189,8 +1189,266 @@ public class gm_bridge_player extends script.base_script
         {
             sb.append("(nearby: could not be read: ").append(t).append(")\n");
         }
+        if (gm_bridge_lib.num(p, "full", 0, 0, 1) == 1)
+        {
+            profile(self, sb);
+        }
         detail[0] = sb.toString().trim();
         return true;
+    }
+
+    private static String listOf(List<String> names, int max)
+    {
+        if (names.isEmpty())
+        {
+            return "none";
+        }
+        return names.size() <= max ? String.join(", ", names) : String.join(", ", names.subList(0, max)) + ", and " + (names.size() - max) + " more";
+    }
+
+    // the highest damage any weapon in the game's own item table has; a weapon far above it was made by a developer
+    private static int weaponCeiling = -1;
+
+    private static int weaponCeiling() throws InterruptedException
+    {
+        if (weaponCeiling < 0)
+        {
+            int[] max = dataTableGetIntColumn(static_item.WEAPON_STAT_BALANCE_TABLE, "max_damage");
+            int top = 0;
+            for (int m : max == null ? new int[0] : max)
+            {
+                top = Math.max(top, m);
+            }
+            weaponCeiling = top;
+        }
+        return weaponCeiling;
+    }
+
+    /**
+     * The fuller picture of a character, for planning a story: careers, gear, what they own, where they
+     * belong, their war record and badges. Read-only. No account name or id is written.
+     */
+    private static void profile(obj_id self, StringBuilder sb) throws InterruptedException
+    {
+        // a part that cannot be read says so, and the rest still shows
+        StringBuilder out = sb;
+        sb.append("CAREERS\n");
+        try
+        {
+            String[] skills = getSkillListingForPlayer(self);
+            List<String> expertise = new ArrayList<>();
+            String pilot = null;
+            int chronicler = 0;
+            for (String s : skills == null ? new String[0] : skills)
+            {
+                if (s.startsWith("expertise_"))
+                {
+                    expertise.add(s.substring("expertise_".length()));
+                }
+                else if (s.startsWith("pilot_") && (pilot == null || s.endsWith("_master") || (!pilot.endsWith("_master") && s.compareTo(pilot) > 0)))
+                {
+                    pilot = s;
+                }
+                else if (s.startsWith("class_chronicles_"))
+                {
+                    ++chronicler;
+                }
+            }
+            out.append("expertise: ").append(expertise.isEmpty() ? "none chosen" : expertise.size() + " boxes: " + listOf(expertise, 24)).append("\n");
+            out.append("pilot: ").append(pilot == null ? "no" : pilot.substring("pilot_".length()).replace('_', ' ')).append("\n");
+            out.append("beast master: ").append(beast_lib.isBeastMaster(self) ? "yes" : "no").append("\n");
+            out.append("chronicler: ").append(chronicler == 0 ? "no" : chronicler + " skill boxes").append("\n");
+        }
+        catch (Throwable t)
+        {
+            if (t instanceof InterruptedException)
+            {
+                throw (InterruptedException)t;
+            }
+            out.append("(careers: could not be read: ").append(t).append(")\n");
+        }
+
+        sb.append("GEAR\n");
+        try
+        {
+            obj_id weapon = getCurrentWeapon(self);
+            if (!isIdValid(weapon) || getTemplateName(weapon).contains("unarmed"))
+            {
+                out.append("weapon: unarmed\n");
+            }
+            else
+            {
+                int min = getWeaponMinDamage(weapon);
+                int max = getWeaponMaxDamage(weapon);
+                out.append("weapon: ").append(shownName(weapon)).append(", damage ").append(min).append("-").append(max).append(", speed ").append(getWeaponAttackSpeed(weapon));
+                int ceiling = weaponCeiling();
+                if (ceiling > 0 && max > 2 * ceiling)
+                {
+                    out.append("  OUT OF SCALE: the strongest weapon in the game's own table does ").append(ceiling)
+                            .append(". A developer's weapon: fights cannot be balanced against it");
+                }
+                out.append("\n");
+            }
+        }
+        catch (Throwable t)
+        {
+            if (t instanceof InterruptedException)
+            {
+                throw (InterruptedException)t;
+            }
+            out.append("(weapon: could not be read: ").append(t).append(")\n");
+        }
+        try
+        {
+            obj_id[] worn = getAllWornItems(self, true);
+            List<String> items = new ArrayList<>();
+            for (obj_id item : worn == null ? new obj_id[0] : worn)
+            {
+                if (!isIdValid(item) || isGameObjectTypeOf(getGameObjectType(item), GOT_weapon))
+                {
+                    continue;
+                }
+                String worn_template = getTemplateName(item);
+                if (worn_template == null || worn_template.contains("inventory") || worn_template.contains("/hair/") || worn_template.contains("datapad") || worn_template.contains("mission_bag") || worn_template.contains("/bank"))
+                {
+                    continue; // what every character carries: not gear
+                }
+                String name = shownName(item);
+                dictionary row = static_item.isStaticItem(item) ? static_item.getMasterItemDictionary(item) : null;
+                int level = row == null ? 0 : row.getInt("required_level");
+                items.add(level > 1 ? name + " (level " + level + ")" : name);
+            }
+            out.append("worn: ").append(listOf(items, 20)).append("\n");
+        }
+        catch (Throwable t)
+        {
+            if (t instanceof InterruptedException)
+            {
+                throw (InterruptedException)t;
+            }
+            out.append("(worn: could not be read: ").append(t).append(")\n");
+        }
+
+        sb.append("OWNS\n");
+        try
+        {
+            String[] label = { "vehicles and mounts", "pets", "familiars" };
+            int[] type = { callable.CALLABLE_TYPE_RIDEABLE, callable.CALLABLE_TYPE_COMBAT_PET, callable.CALLABLE_TYPE_FAMILIAR };
+            for (int i = 0; i < type.length; ++i)
+            {
+                obj_id[] devices = callable.getDatapadCallablesByType(self, type[i]);
+                List<String> names = new ArrayList<>();
+                for (obj_id d : devices == null ? new obj_id[0] : devices)
+                {
+                    names.add(shownName(d));
+                }
+                out.append(label[i]).append(": ").append(listOf(names, 10)).append("\n");
+            }
+            obj_id[] ships = space_transition.findShipControlDevicesForPlayer(self);
+            List<String> shipNames = new ArrayList<>();
+            for (obj_id d : ships == null ? new obj_id[0] : ships)
+            {
+                shipNames.add(shownName(d));
+            }
+            out.append("ships: ").append(listOf(shipNames, 10)).append("\n");
+        }
+        catch (Throwable t)
+        {
+            if (t instanceof InterruptedException)
+            {
+                throw (InterruptedException)t;
+            }
+            out.append("(datapad: could not be read: ").append(t).append(")\n");
+        }
+
+        sb.append("BELONGS\n");
+        try
+        {
+            obj_id home = getHouseId(self);
+            if (isIdValid(home) && exists(home))
+            {
+                location at = getWorldLocation(home);
+                out.append("residence: ").append(shownName(home)).append(" on ").append(at.area).append(" at ").append((int)at.x).append(" ").append((int)at.z).append("\n");
+            }
+            else
+            {
+                out.append("residence: ").append(isIdValid(home) ? "declared (the building is not loaded now)" : "none declared").append("\n");
+            }
+            int city = getCitizenOfCityId(self);
+            if (city > 0)
+            {
+                out.append("city: citizen of ").append(cityGetName(city)).append(self.equals(cityGetLeader(city)) ? " (its mayor)" : "").append("\n");
+            }
+            else
+            {
+                out.append("city: no citizenship\n");
+            }
+            int guild = getGuildId(self);
+            if (guild > 0)
+            {
+                String title = guildGetMemberTitle(guild, self);
+                out.append("guild: ").append(guildGetName(guild)).append(" <").append(guildGetAbbrev(guild)).append(">")
+                        .append(self.equals(guildGetLeader(guild)) ? ", its leader" : "")
+                        .append(title == null || title.isEmpty() ? "" : ", title \"" + title + "\"").append("\n");
+            }
+            else
+            {
+                out.append("guild: none\n");
+            }
+        }
+        catch (Throwable t)
+        {
+            if (t instanceof InterruptedException)
+            {
+                throw (InterruptedException)t;
+            }
+            out.append("(home: could not be read: ").append(t).append(")\n");
+        }
+
+        sb.append("WAR RECORD\n");
+        try
+        {
+            out.append("now: rank ").append(pvpGetCurrentGcwRank(self)).append(", rating ").append(pvpGetCurrentGcwRating(self)).append("\n");
+            out.append("lifetime: ").append(pvpGetLifetimeGcwPoints(self)).append(" war points, ").append(pvpGetLifetimePvpKills(self)).append(" players defeated; highest rank held: Imperial ")
+                    .append(pvpGetMaxGcwImperialRank(self)).append(", Rebel ").append(pvpGetMaxGcwRebelRank(self)).append("\n");
+        }
+        catch (Throwable t)
+        {
+            if (t instanceof InterruptedException)
+            {
+                throw (InterruptedException)t;
+            }
+            out.append("(war record: could not be read: ").append(t).append(")\n");
+        }
+
+        sb.append("BADGES\n");
+        try
+        {
+            String[] badges = getCompletedCollectionSlotsInBook(self, "badge_book");
+            List<String> places = new ArrayList<>();
+            List<String> others = new ArrayList<>();
+            for (String b : badges == null ? new String[0] : badges)
+            {
+                if (b.startsWith("exp_") || b.startsWith("bdg_exp_"))
+                {
+                    places.add(b.replaceFirst("^(bdg_)?exp_", "").replace('_', ' '));
+                }
+                else
+                {
+                    others.add(b.replace('_', ' '));
+                }
+            }
+            out.append("places visited (exploration badges): ").append(listOf(places, 30)).append("\n");
+            out.append("other badges: ").append(listOf(others, 30)).append("\n");
+        }
+        catch (Throwable t)
+        {
+            if (t instanceof InterruptedException)
+            {
+                throw (InterruptedException)t;
+            }
+            out.append("(badges: could not be read: ").append(t).append(")\n");
+        }
     }
 
     private static final String CHRONICLE = "gm_chronicle";
