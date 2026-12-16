@@ -91,10 +91,16 @@ public class gm_actor extends script.base_script
             return SCRIPT_CONTINUE;
         }
         utils.setScriptVar(self, VAR + ".stage", stage);
+        int total = 0;
+        for (int d : damage == null ? new int[0] : damage)
+        {
+            total += d;
+        }
+        String numbers = "damage=" + total + " health=" + getHealth(self) + "/" + max;
         String[] kinds = { "attacked", "half", "low" };
         for (int s = seen + 1; s <= stage; ++s)
         {
-            event(self, kinds[s - 1], attacker, null);
+            event(self, kinds[s - 1], attacker, numbers);
             react(self, kinds[s - 1], attacker);
         }
         return SCRIPT_CONTINUE;

@@ -814,9 +814,16 @@ public class gm_bridge_player extends script.base_script
         }
         int count = gm_bridge_lib.num(p, "count", 1, 1, 6);
         int radius = gm_bridge_lib.num(p, "radius", 6, 0, 60);
-        int level = gm_bridge_lib.num(p, "level", -1, 1, 90);
+        // no level given: the player's own, so a fight is a fair one
+        int level = gm_bridge_lib.num(p, "level", Math.max(1, Math.min(90, getLevel(self))), 1, 90);
         int minutes = gm_bridge_lib.num(p, "minutes", 30, 1, 180);
         boolean hold = !gm_bridge_lib.str(p, "hold").equals("0");
+        String toughness = gm_bridge_lib.str(p, "toughness");
+        if (!toughness.isEmpty() && !toughness.matches("normal|elite|boss"))
+        {
+            detail[0] = "toughness: normal, elite or boss";
+            return false;
+        }
         location here = getLocation(self);
         boolean indoors = isIdValid(here.cell);
         for (int i = 0; i < count; ++i)
@@ -832,6 +839,10 @@ public class gm_bridge_player extends script.base_script
                 break;
             }
             setObjVar(mob, gm_actor.VAR + ".scene", scene);
+            if (toughness.equals("elite") || toughness.equals("boss"))
+            {
+                toughen(mob, level, toughness.equals("boss") ? 2 : 1);
+            }
             if (!name.isEmpty())
             {
                 setName(mob, pgc_quests.useFilteredQuestText(name));
@@ -847,8 +858,39 @@ public class gm_bridge_player extends script.base_script
             objects.add(gm_bridge_lib.oidString(mob));
         }
         detail[0] = "scene " + scene + ": " + mobile + " x" + objects.size() + (objects.size() < count ? " of " + count + " (unknown mobile or create failed)" : "")
-                + (hold ? ", holding (cannot be attacked until told to attack)" : "") + ", gone in " + minutes + " min";
+                + ", level " + level + (toughness.isEmpty() ? "" : " " + toughness) + (hold ? ", holding (cannot be attacked until told to attack)" : "") + ", gone in " + minutes + " min";
         return !objects.isEmpty();
+    }
+
+    /** Health and weapon damage of the elite (1) or boss (2) class at this level, as create.initializeCreature sets them. */
+    private static void toughen(obj_id mob, int level, int difficultyClass) throws InterruptedException
+    {
+        String prefix = difficultyClass == 2 ? "Boss_" : "Elite_";
+        int health = dataTableGetInt(create.STAT_BALANCE_TABLE, level - 1, prefix + "HP");
+        float damagePerSecond = dataTableGetFloat(create.STAT_BALANCE_TABLE, level - 1, prefix + "damagePerSecond");
+        if (health <= 0 || damagePerSecond <= 0)
+        {
+            return;
+        }
+        setObjVar(mob, "difficultyClass", difficultyClass);
+        setMaxAttrib(mob, HEALTH, health);
+        setAttrib(mob, HEALTH, health);
+        obj_id[] held = {
+            getCurrentWeapon(mob),
+            getDefaultWeapon(mob),
+            aiHasPrimaryWeapon(mob) ? aiGetPrimaryWeapon(mob) : null,
+            aiHasSecondaryWeapon(mob) ? aiGetSecondaryWeapon(mob) : null
+        };
+        for (obj_id weapon : held)
+        {
+            float speed = isIdValid(weapon) ? getWeaponAttackSpeed(weapon) : 0.0f;
+            if (speed > 0.0f)
+            {
+                setWeaponMaxDamage(weapon, Math.round(damagePerSecond * speed * 1.5f));
+                setWeaponMinDamage(weapon, Math.round(damagePerSecond * speed * 0.5f));
+                weapons.setWeaponData(weapon);
+            }
+        }
     }
 
     /** Free text to the player: a system message, a pop-up, a comm call or a mail. */
