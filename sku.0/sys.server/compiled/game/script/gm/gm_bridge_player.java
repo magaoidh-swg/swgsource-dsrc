@@ -112,6 +112,16 @@ public class gm_bridge_player extends script.base_script
                 case "narrate":
                     ok = doNarrate(self, p, detail);
                     break;
+                case "situation":
+                    ok = doSituation(self, p, detail);
+                    break;
+                case "chronicle":
+                    ok = doChronicle(self, p, detail, objects);
+                    if (ok && detail[0] == null)
+                    {
+                        return SCRIPT_CONTINUE; // start: gmBridgeChronicleActivate writes the result
+                    }
+                    break;
                 case "eval":
                     ok = gm_bridge_lib.runEval(gm_bridge_lib.str(p, "class"), self, p, detail);
                     break;
@@ -129,7 +139,7 @@ public class gm_bridge_player extends script.base_script
             ok = false;
             detail[0] = "exception: " + t;
         }
-        boolean hasObjects = verb.equals("grant") || verb.equals("spawn") || verb.equals("scene");
+        boolean hasObjects = verb.equals("grant") || verb.equals("spawn") || verb.equals("scene") || verb.equals("chronicle");
         gm_bridge_lib.writeResult(id, ok, getPlayerName(self), detail[0], hasObjects ? objects : null);
         return SCRIPT_CONTINUE;
     }
@@ -891,6 +901,634 @@ public class gm_bridge_player extends script.base_script
                 weapons.setWeaponData(weapon);
             }
         }
+    }
+
+    private static String percent(int imperial)
+    {
+        return "Imperial " + imperial + "% / Rebel " + (100 - imperial) + "%" + (imperial > 52 ? " (Imperial hold)" : imperial < 48 ? " (Rebel hold)" : " (contested)");
+    }
+
+    /** A display name: a packed string id is localized; an NPC without one falls back to its creature name. */
+    private static String shownName(obj_id o) throws InterruptedException
+    {
+        String name = getName(o);
+        if (name != null && name.matches("@?[a-z0-9_/]+:[a-z0-9_]+"))
+        {
+            // a string id, with or without its @: the localized text, else its key in plain words
+            String key = name.substring(name.indexOf(':') + 1);
+            string_id sid = new string_id(name.substring(name.startsWith("@") ? 1 : 0, name.indexOf(':')), key);
+            String text = localize(sid);
+            name = text == null || text.isEmpty() ? key.replace('_', ' ') : text;
+        }
+        if (name == null || name.isEmpty())
+        {
+            name = isPlayer(o) ? getPlayerName(o) : getCreatureName(o);
+        }
+        return name == null ? "?" : name;
+    }
+
+    private static String factionOf(obj_id who) throws InterruptedException
+    {
+        String faction = factions.getFaction(who);
+        if (faction == null || faction.isEmpty())
+        {
+            return factions.isOnLeave(who) ? "on leave" : "neutral";
+        }
+        return faction + (isPlayer(who) ? (factions.isDeclared(who) ? " (special forces)" : factions.isCovert(who) ? " (combatant)" : "") : "");
+    }
+
+    /**
+     * Read-only: where the player is, how the war stands there, who the character is, and who and what
+     * is near. Each part is gathered on its own, so one that fails is reported and the rest still arrive.
+     */
+    private static boolean doSituation(obj_id self, dictionary p, String[] detail) throws InterruptedException
+    {
+        int range = gm_bridge_lib.num(p, "range", 64, 16, 128);
+        StringBuilder sb = new StringBuilder();
+        String scene = getCurrentSceneName();
+        location world = getWorldLocation(self);
+
+        // where
+        try
+        {
+            sb.append("WHERE\n");
+            sb.append("planet: ").append(scene).append(isSpaceScene() ? " (space)" : "").append("\n");
+            sb.append("position: ").append((int)world.x).append(" ").append((int)world.z).append(utils.isNightTime() ? ", night" : ", day").append("\n");
+            region[] cities = getRegionsWithMunicipalAtPoint(world, regions.MUNI_TRUE);
+            String city = cities == null || cities.length == 0 || cities[0] == null ? null : cities[0].getName();
+            if (city != null && city.startsWith("@"))
+            {
+                string_id sid = utils.unpackString(city);
+                String text = sid == null ? null : localize(sid);
+                city = text == null || text.isEmpty() ? (sid == null ? city : sid.getAsciiId()) : text;
+            }
+            map_location near = planetary_map.findClosestLocation(world, "city", "");
+            if (city != null)
+            {
+                sb.append("city: ").append(city).append("\n");
+            }
+            else if (near != null)
+            {
+                location there = new location((float)near.getX(), 0.0f, (float)near.getY(), scene);
+                String name = near.getLocationName();
+                if (name != null && name.startsWith("@"))
+                {
+                    string_id sid = utils.unpackString(name);
+                    String text = sid == null ? null : localize(sid);
+                    name = text == null || text.isEmpty() ? name : text;
+                }
+                sb.append("city: none (wilderness); nearest is ").append(name).append(", ").append((int)getDistance(new location(world.x, 0.0f, world.z, scene), there)).append(" m away\n");
+            }
+            else
+            {
+                sb.append("city: none\n");
+            }
+            int cityId = getCityAtLocation(world, 0);
+            if (cityId > 0 && cityExists(cityId))
+            {
+                int f = cityGetFaction(cityId);
+                sb.append("player city: ").append(cityGetName(cityId)).append(f == -615855020 ? " (Imperial aligned)" : f == 370444368 ? " (Rebel aligned)" : " (unaligned)").append("\n");
+            }
+            location local = getLocation(self);
+            if (isIdValid(local.cell))
+            {
+                obj_id building = getTopMostContainer(self);
+                String cell = getCellName(local.cell);
+                sb.append("indoors: ").append(isIdValid(building) ? getTemplateName(building) : "a building").append(cell == null ? "" : ", room " + cell).append("\n");
+            }
+            else
+            {
+                sb.append("indoors: no\n");
+            }
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            sb.append("(where: could not be read: ").append(t).append(")\n");
+        }
+
+        // the war
+        try
+        {
+            sb.append("WAR\n");
+            String gcwRegion = gcw.getGcwRegion(self);
+            if (gcwRegion != null && !gcwRegion.isEmpty())
+            {
+                sb.append("this region (").append(gcwRegion).append("): ").append(percent(gcw.getImperialPercentileByRegion(self))).append("\n");
+            }
+            else
+            {
+                sb.append("this region: no Galactic Civil War scoring here\n");
+            }
+            sb.append("planet ").append(scene).append(": ").append(percent(getGcwGroupImperialScorePercentile(scene))).append("\n");
+            sb.append("galaxy: ").append(percent(getGcwGroupImperialScorePercentile("galaxy"))).append("\n");
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            sb.append("(war: could not be read: ").append(t).append(")\n");
+        }
+
+        // the character
+        try
+        {
+            sb.append("CHARACTER\n");
+            String template = getSkillTemplate(self);
+            String profession = template == null || template.isEmpty() ? "none" : skill.getProfessionName(template);
+            sb.append("name: ").append(getPlayerName(self)).append("\n");
+            sb.append("profession: ").append(profession == null || profession.isEmpty() ? template : profession).append(" (").append(template).append("), level ").append(getLevel(self)).append("\n");
+            sb.append("species: ").append(utils.getPlayerSpeciesName(getSpecies(self))).append(getGender(self) == GENDER_FEMALE ? ", female" : ", male").append("\n");
+            sb.append("faction: ").append(factionOf(self));
+            int rank = pvpGetCurrentGcwRank(self);
+            if (rank > 0)
+            {
+                sb.append(", war rank ").append(rank);
+            }
+            sb.append("\n");
+            if (template != null && template.startsWith("force"))
+            {
+                sb.append("jedi: yes\n");
+            }
+            int guild = getGuildId(self);
+            if (guild > 0)
+            {
+                sb.append("guild: ").append(guildGetName(guild)).append("\n");
+            }
+            obj_id group = getGroupObject(self);
+            String[] members = isIdValid(group) ? getGroupMemberNames(group) : null;
+            sb.append("group: ").append(members == null || members.length < 2 ? "alone" : String.join(", ", members)).append("\n");
+            List<String> doing = new ArrayList<>();
+            if (getState(self, STATE_COMBAT) == 1)
+            {
+                doing.add("in combat");
+            }
+            if (isIncapacitated(self) || isDead(self))
+            {
+                doing.add("down");
+            }
+            if (isIdValid(getMountId(self)))
+            {
+                doing.add("mounted");
+            }
+            if (getPerformanceType(self) != 0)
+            {
+                doing.add("performing");
+            }
+            if (isAwayFromKeyBoard(self))
+            {
+                doing.add("away from keyboard");
+            }
+            sb.append("now: ").append(doing.isEmpty() ? "idle" : String.join(", ", doing)).append("\n");
+            obj_id target = getLookAtTarget(self);
+            if (isIdValid(target) && exists(target))
+            {
+                sb.append("looking at: ").append(shownName(target)).append("\n");
+            }
+            obj_id weapon = getCurrentWeapon(self);
+            if (isIdValid(weapon))
+            {
+                sb.append("weapon: ").append(getTemplateName(weapon)).append("\n");
+            }
+            int born = getPlayerBirthDate(self);
+            sb.append("history: ").append(getPlayerPlayedTime(self) / 3600).append(" h played");
+            if (born > 0)
+            {
+                sb.append(", character ").append(getCurrentBirthDate() - born).append(" days old");
+            }
+            int[] active = questGetAllActiveQuestIds(self);
+            int[] done = questGetAllCompletedQuestIds(self);
+            String[] badges = getCompletedCollectionSlotsInBook(self, "badge_book");
+            sb.append(", ").append(active == null ? 0 : active.length).append(" quests active, ").append(done == null ? 0 : done.length).append(" completed, ")
+                    .append(badges == null ? 0 : badges.length).append(" badges\n");
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            sb.append("(character: could not be read: ").append(t).append(")\n");
+        }
+
+        // who is near
+        try
+        {
+            sb.append("NEARBY (within ").append(range).append(" m)\n");
+            obj_id[] players = getPlayerCreaturesInRange(self, (float)range);
+            int shown = 0;
+            for (obj_id other : players == null ? new obj_id[0] : players)
+            {
+                if (!isIdValid(other) || other.equals(self) || !exists(other) || isGod(other) || stealth.hasInvisibleBuff(other))
+                {
+                    continue;
+                }
+                if (++shown > 12)
+                {
+                    continue;
+                }
+                String template = getSkillTemplate(other);
+                String profession = template == null || template.isEmpty() ? "?" : skill.getProfessionName(template);
+                sb.append("player: ").append(getPlayerName(other)).append(", ").append(profession == null || profession.isEmpty() ? template : profession).append(" ").append(getLevel(other))
+                        .append(", ").append(factionOf(other)).append(", ").append((int)getDistance(self, other)).append(" m\n");
+            }
+            sb.append(shown == 0 ? "players: none\n" : shown > 12 ? "players: " + shown + " in all\n" : "");
+            obj_id[] npcs = getNPCsInRange(self, (float)range);
+            java.util.Map<String, int[]> kinds = new java.util.LinkedHashMap<>();
+            int total = 0;
+            for (obj_id npc : npcs == null ? new obj_id[0] : npcs)
+            {
+                if (!isIdValid(npc) || !exists(npc) || isPlayer(npc) || isDead(npc))
+                {
+                    continue;
+                }
+                ++total;
+                boolean actor = hasScript(npc, "gm.gm_actor");
+                String key = shownName(npc) + (actor ? " [your scene actor " + gm_bridge_lib.oidString(npc) + "]" : "");
+                int[] k = kinds.get(key);
+                if (k == null)
+                {
+                    // count, lowest level, highest level, hostile to the player, fighting, nearest distance
+                    k = new int[] { 0, 999, 0, 0, 0, 9999 };
+                    kinds.put(key, k);
+                }
+                int level = getLevel(npc);
+                k[0]++;
+                k[1] = Math.min(k[1], level);
+                k[2] = Math.max(k[2], level);
+                k[3] |= !isInvulnerable(npc) && (aiIsAggressive(npc) || pvpIsEnemy(self, npc)) ? 1 : 0;
+                k[4] |= getState(npc, STATE_COMBAT) == 1 ? 1 : 0;
+                k[5] = Math.min(k[5], (int)getDistance(self, npc));
+            }
+            // hostile kinds first, then the nearest
+            List<java.util.Map.Entry<String, int[]>> ordered = new ArrayList<>(kinds.entrySet());
+            ordered.sort((a, b) -> a.getValue()[3] != b.getValue()[3] ? b.getValue()[3] - a.getValue()[3] : a.getValue()[5] - b.getValue()[5]);
+            int lines = 0;
+            for (java.util.Map.Entry<String, int[]> e : ordered)
+            {
+                if (++lines > 14)
+                {
+                    break;
+                }
+                int[] k = e.getValue();
+                sb.append("npc: ").append(k[0] > 1 ? k[0] + " x " : "").append(e.getKey()).append(", level ").append(k[1] == k[2] ? "" + k[1] : k[1] + "-" + k[2])
+                        .append(k[3] == 1 ? ", hostile" : "").append(k[4] == 1 ? ", fighting" : "").append(", ").append(k[5]).append(" m\n");
+            }
+            sb.append(total == 0 ? "npcs: none\n" : kinds.size() > 14 ? "npcs: " + total + " in all, " + kinds.size() + " kinds; 14 shown\n" : "");
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            sb.append("(nearby: could not be read: ").append(t).append(")\n");
+        }
+        detail[0] = sb.toString().trim();
+        return true;
+    }
+
+    private static final String CHRONICLE = "gm_chronicle";
+    private static final String[] CHRONICLE_PLANETS = { "tatooine", "naboo", "corellia", "rori", "talus", "dantooine", "lok", "yavin4", "endor", "dathomir", "kashyyyk_main", "mustafar" };
+
+    /** Free text for a chronicle: filtered, and without the characters its task format splits on. */
+    private static String chronicleText(dictionary p, String key, int max, String[] detail) throws InterruptedException
+    {
+        String text = p.getString(key) == null ? "" : p.getString(key).trim();
+        if (text.isEmpty() || text.length() > max)
+        {
+            detail[0] = key + ": 1 to " + max + " characters";
+            return null;
+        }
+        return pgc_quests.useFilteredQuestText(text.replace('~', '-').replace('\n', ' ').replace('\r', ' '));
+    }
+
+    /**
+     * A Chronicles quest authored from outside, in steps: draft (title, text, by), task (one per call, checked
+     * against the relic table), start (the game's own shared-holocron creation, then activation), and status,
+     * advance and abandon for a quest that is running.
+     */
+    private boolean doChronicle(obj_id self, dictionary p, String[] detail, List<String> objects) throws InterruptedException
+    {
+        String action = gm_bridge_lib.str(p, "action");
+        switch (action)
+        {
+            case "draft":
+            {
+                String title = chronicleText(p, "title", 60, detail);
+                String text = title == null ? null : chronicleText(p, "text", 500, detail);
+                String by = gm_bridge_lib.str(p, "by");
+                if (text == null)
+                {
+                    return false;
+                }
+                if (!by.matches("[A-Za-z][A-Za-z '-]{1,30}"))
+                {
+                    detail[0] = "by: the chronicler's name, letters, 2 to 31 characters";
+                    return false;
+                }
+                utils.removeScriptVarTree(self, CHRONICLE);
+                utils.setScriptVar(self, CHRONICLE + ".title", title);
+                utils.setScriptVar(self, CHRONICLE + ".text", text);
+                utils.setScriptVar(self, CHRONICLE + ".by", by);
+                utils.setScriptVar(self, CHRONICLE + ".n", 0);
+                detail[0] = "draft started: " + title;
+                return true;
+            }
+            case "task":
+            {
+                if (!utils.hasScriptVar(self, CHRONICLE + ".n"))
+                {
+                    detail[0] = "no draft: start one with action=draft";
+                    return false;
+                }
+                int n = utils.getIntScriptVar(self, CHRONICLE + ".n");
+                if (n >= pgc_quests.PGC_QUEST_MAX_NUM_TASKS)
+                {
+                    detail[0] = "a chronicle has at most " + pgc_quests.PGC_QUEST_MAX_NUM_TASKS + " tasks";
+                    return false;
+                }
+                String relic = gm_bridge_lib.str(p, "relic");
+                String[] info = relic.matches("[a-z0-9_]{1,80}") ? getCollectionSlotInfo(relic) : null;
+                if (info == null || !"saga_relic_book".equals(info[COLLECTION_INFO_INDEX_BOOK]))
+                {
+                    detail[0] = "relic: not a chronicle relic (a slot of saga_relic_book in collection.tab)";
+                    return false;
+                }
+                String type = info[COLLECTION_INFO_INDEX_COLLECTION];
+                String title = chronicleText(p, "title", 60, detail);
+                String text = title == null ? null : chronicleText(p, "text", 300, detail);
+                if (text == null)
+                {
+                    return false;
+                }
+                String spec = n + "~" + relic + "~" + title + "~" + text;
+                switch (type)
+                {
+                    case pgc_quests.SAGA_DESTROY_MULTIPLE:
+                    case pgc_quests.SAGA_CRAFT_ITEM:
+                        spec += "~x~" + gm_bridge_lib.num(p, "count", 1, 1, 50);
+                        break;
+                    case pgc_quests.SAGA_DESTROY_MULTIPLE_LOOT:
+                    {
+                        String message = chronicleText(p, "message", 200, detail);
+                        if (message == null)
+                        {
+                            return false;
+                        }
+                        spec += "~x~" + gm_bridge_lib.num(p, "count", 1, 1, 50) + "~" + message + "~" + gm_bridge_lib.num(p, "drop", 50, 1, 100);
+                        break;
+                    }
+                    case pgc_quests.SAGA_COMM_MESSAGE:
+                    {
+                        String message = chronicleText(p, "message", 500, detail);
+                        if (message == null)
+                        {
+                            return false;
+                        }
+                        spec += "~x~" + message;
+                        break;
+                    }
+                    case pgc_quests.SAGA_GOTO_LOCATION:
+                        if (relic.equals(pgc_quests.PGC_RELIC_SLOT_GOTO_GENERIC_LOC))
+                        {
+                            String planet = gm_bridge_lib.str(p, "planet");
+                            if (!java.util.Arrays.asList(CHRONICLE_PLANETS).contains(planet))
+                            {
+                                detail[0] = "planet: one of " + String.join(", ", CHRONICLE_PLANETS);
+                                return false;
+                            }
+                            String place = chronicleText(p, "place", 40, detail);
+                            if (place == null)
+                            {
+                                return false;
+                            }
+                            if (gm_bridge_lib.str(p, "x").isEmpty() || gm_bridge_lib.str(p, "z").isEmpty())
+                            {
+                                detail[0] = "x and z: the world coordinates to travel to";
+                                return false;
+                            }
+                            spec += "~" + gm_bridge_lib.num(p, "x", 0, -8000, 8000) + ":0:" + gm_bridge_lib.num(p, "z", 0, -8000, 8000) + ":" + planet + ":" + place.replace(':', ' ');
+                        }
+                        break;
+                    case pgc_quests.SAGA_PVP_OBJECTIVE:
+                        spec += "~" + gm_bridge_lib.num(p, "count", 1, 1, 20);
+                        break;
+                    default:
+                        detail[0] = "relic " + relic + " is a " + type + " task, which cannot be used here (use kill, kill and loot, travel, comm, craft or pvp relics)";
+                        return false;
+                }
+                boolean anywhere = relic.equals(pgc_quests.PGC_RELIC_SLOT_GOTO_GENERIC_LOC);
+                if (!anywhere && !gm_bridge_lib.str(p, "planet").isEmpty())
+                {
+                    // a waypoint for a task whose relic has none: the game makes it when the task becomes active
+                    String planet = gm_bridge_lib.str(p, "planet");
+                    String place = java.util.Arrays.asList(CHRONICLE_PLANETS).contains(planet) ? chronicleText(p, "place", 40, detail) : null;
+                    if (place == null || gm_bridge_lib.str(p, "x").isEmpty() || gm_bridge_lib.str(p, "z").isEmpty())
+                    {
+                        detail[0] = "a waypoint needs planet (one of " + String.join(", ", CHRONICLE_PLANETS) + "), x, z and place";
+                        return false;
+                    }
+                    utils.setScriptVar(self, CHRONICLE + ".w" + n, gm_bridge_lib.num(p, "x", 0, -8000, 8000) + ":" + gm_bridge_lib.num(p, "z", 0, -8000, 8000) + ":" + planet + ":" + place.replace(':', ' '));
+                }
+                String target = gm_bridge_lib.str(p, "target");
+                if (!target.isEmpty())
+                {
+                    boolean kill = type.equals(pgc_quests.SAGA_DESTROY_MULTIPLE) || type.equals(pgc_quests.SAGA_DESTROY_MULTIPLE_LOOT);
+                    if (!kill || !target.matches("[a-z0-9_]{1,80}"))
+                    {
+                        detail[0] = "target: a creature name from creatures.tab, on a kill task only";
+                        return false;
+                    }
+                    utils.setScriptVar(self, CHRONICLE + ".c" + n, target);
+                }
+                utils.setScriptVar(self, CHRONICLE + ".t" + n, spec);
+                utils.setScriptVar(self, CHRONICLE + ".n", n + 1);
+                detail[0] = "task " + (n + 1) + " added: " + type.substring("saga_relic_".length()) + " " + relic;
+                return true;
+            }
+            case "start":
+            {
+                int n = utils.hasScriptVar(self, CHRONICLE + ".n") ? utils.getIntScriptVar(self, CHRONICLE + ".n") : 0;
+                if (n < 1)
+                {
+                    detail[0] = "the draft has no tasks";
+                    return false;
+                }
+                if (pgc_quests.hasMaxActivatedQuests(self))
+                {
+                    detail[0] = "the player already has " + pgc_quests.PGC_QUEST_MAX_NUM_QUESTS + " chronicles active, the most the game allows";
+                    return false;
+                }
+                dictionary quest = new dictionary();
+                quest.put("isShared", true);
+                quest.put("questName", utils.getStringScriptVar(self, CHRONICLE + ".title"));
+                quest.put("questDescription", utils.getStringScriptVar(self, CHRONICLE + ".text"));
+                quest.put("quest_creator_id", self);
+                quest.put("quest_creator_name", utils.getStringScriptVar(self, CHRONICLE + ".by"));
+                quest.put("quest_creator_station_id", 0);
+                quest.put("totalTasks", n);
+                for (int i = 0; i < n; ++i)
+                {
+                    quest.put("" + i, utils.getStringScriptVar(self, CHRONICLE + ".t" + i));
+                }
+                utils.setScriptVar(self, CHRONICLE + ".before", chronicleHolocrons(self));
+                utils.setScriptVar(self, CHRONICLE + ".made", n);
+                utils.removeScriptVar(self, CHRONICLE + ".n");
+                messageTo(self, "handleSharedPgcHolocronCreation", quest, 0, false);
+                dictionary next = new dictionary();
+                next.put("id", p.getString("id"));
+                messageTo(self, "gmBridgeChronicleActivate", next, 2, false);
+                return true; // detail stays null: gmBridgeChronicleActivate writes the result
+            }
+            case "status":
+            {
+                obj_id[] active = pgc_quests.getActivateQuestHolocrons(self);
+                StringBuilder sb = new StringBuilder("active=" + (active == null ? 0 : active.length) + " of " + pgc_quests.PGC_QUEST_MAX_NUM_QUESTS);
+                for (obj_id h : active == null ? new obj_id[0] : active)
+                {
+                    sb.append("\n").append(gm_bridge_lib.oidString(h)).append(" \"").append(pgc_quests.getQuestName(h)).append("\" by ")
+                            .append(getStringObjVar(h, pgc_quests.PCG_QUEST_CREATOR_NAME_OBJVAR))
+                            .append(hasObjVar(h, pgc_quests.PCG_QUEST_COMPLETE_OBJVAR) ? " complete" : " task " + (getIntObjVar(h, pgc_quests.PCG_QUEST_CUR_QUEST_PHASE_OBJVAR) + 1))
+                            .append(" of ").append(getIntObjVar(h, pgc_quests.PCG_QUEST_NUM_TASKS_OBJVAR));
+                    objects.add(gm_bridge_lib.oidString(h));
+                }
+                detail[0] = sb.toString();
+                return true;
+            }
+            case "advance":
+            case "abandon":
+            {
+                obj_id holocron = activeChronicle(self, gm_bridge_lib.str(p, "oid"));
+                if (!isIdValid(holocron))
+                {
+                    detail[0] = "oid: not one of this player's active chronicles (action=status lists them)";
+                    return false;
+                }
+                String name = pgc_quests.getQuestName(holocron);
+                if (action.equals("abandon"))
+                {
+                    pgc_quests.setQuestAbandoned(getContainedBy(holocron), self);
+                    destroyObject(holocron);
+                    detail[0] = "abandoned and removed: " + name;
+                    return true;
+                }
+                if (hasObjVar(holocron, pgc_quests.PCG_QUEST_COMPLETE_OBJVAR))
+                {
+                    detail[0] = "already complete: " + name;
+                    return false;
+                }
+                int phase = getIntObjVar(holocron, pgc_quests.PCG_QUEST_CUR_QUEST_PHASE_OBJVAR);
+                pgc_quests.setTaskComplete(holocron, pgc_quests.getPhaseObjVarString(phase), pgc_quests.getTaskObjVarString(0));
+                detail[0] = "task " + (phase + 1) + " of " + getIntObjVar(holocron, pgc_quests.PCG_QUEST_NUM_TASKS_OBJVAR) + " completed: " + name
+                        + (hasObjVar(holocron, pgc_quests.PCG_QUEST_COMPLETE_OBJVAR) ? " (the chronicle is now complete)" : "");
+                return true;
+            }
+            default:
+                detail[0] = "action: draft, task, start, status, advance or abandon";
+                return false;
+        }
+    }
+
+    /** Chronicle holocrons lying in the player's inventory (not yet activated). */
+    private static obj_id[] chronicleHolocrons(obj_id self) throws InterruptedException
+    {
+        List<obj_id> found = new ArrayList<>();
+        obj_id[] items = getContents(utils.getInventoryContainer(self));
+        for (obj_id item : items == null ? new obj_id[0] : items)
+        {
+            if (isIdValid(item) && pgc_quests.isPgcQuestObject(item))
+            {
+                found.add(item);
+            }
+        }
+        return found.toArray(new obj_id[0]);
+    }
+
+    private static obj_id activeChronicle(obj_id self, String oid) throws InterruptedException
+    {
+        obj_id[] active = oid.matches("[1-9][0-9]{0,18}") ? pgc_quests.getActivateQuestHolocrons(self) : null;
+        for (obj_id h : active == null ? new obj_id[0] : active)
+        {
+            if (gm_bridge_lib.oidString(h).equals(oid))
+            {
+                return h;
+            }
+        }
+        return null;
+    }
+
+    /** Second half of chronicle start: the holocron the game just made is activated, as the menu would. */
+    public int gmBridgeChronicleActivate(obj_id self, dictionary params) throws InterruptedException
+    {
+        String id = params.getString("id");
+        List<String> objects = new ArrayList<>();
+        String detail;
+        boolean ok = false;
+        try
+        {
+            obj_id[] before = utils.getObjIdArrayScriptVar(self, CHRONICLE + ".before");
+            obj_id made = null;
+            for (obj_id h : chronicleHolocrons(self))
+            {
+                boolean old = false;
+                for (obj_id b : before == null ? new obj_id[0] : before)
+                {
+                    old = old || b.equals(h);
+                }
+                if (!old && hasObjVar(h, pgc_quests.PCG_QUEST_SHARED_HOLOCRON_OBJVAR))
+                {
+                    made = h;
+                }
+            }
+            int tasks = utils.hasScriptVar(self, CHRONICLE + ".made") ? utils.getIntScriptVar(self, CHRONICLE + ".made") : 0;
+            for (int i = 0; isIdValid(made) && i < tasks; ++i)
+            {
+                String base = pgc_quests.getPgcBaseObjVar(pgc_quests.getPhaseObjVarString(i), pgc_quests.getTaskObjVarString(0));
+                if (utils.hasScriptVar(self, CHRONICLE + ".w" + i))
+                {
+                    String[] w = utils.getStringScriptVar(self, CHRONICLE + ".w" + i).split(":", 4);
+                    setObjVar(made, base + ".waypoint", new location(Float.parseFloat(w[0]), 0.0f, Float.parseFloat(w[1]), w[2]));
+                    setObjVar(made, base + ".waypointName", w[3]);
+                }
+                if (utils.hasScriptVar(self, CHRONICLE + ".c" + i))
+                {
+                    setObjVar(made, base + ".social_group", "-"); // not the relic's group: only the named creature counts
+                    setObjVar(made, base + ".creature_name", utils.getStringScriptVar(self, CHRONICLE + ".c" + i));
+                }
+            }
+            utils.removeScriptVarTree(self, CHRONICLE);
+            if (!isIdValid(made))
+            {
+                detail = "the game did not create the chronicle (inventory full, or a task it could not build)";
+            }
+            else if (!pgc_quests.activateQuestHolocron(made, self))
+            {
+                destroyObject(made);
+                detail = "the chronicle could not be activated (no datapad?); it was removed";
+            }
+            else
+            {
+                ok = true;
+                objects.add(gm_bridge_lib.oidString(made));
+                detail = "chronicle started: \"" + pgc_quests.getQuestName(made) + "\", " + getIntObjVar(made, pgc_quests.PCG_QUEST_NUM_TASKS_OBJVAR) + " task(s), in the player's journal";
+            }
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            detail = "exception: " + t;
+        }
+        gm_bridge_lib.writeResult(id, ok, getPlayerName(self), detail, objects);
+        return SCRIPT_CONTINUE;
     }
 
     /** Free text to the player: a system message, a pop-up, a comm call or a mail. */

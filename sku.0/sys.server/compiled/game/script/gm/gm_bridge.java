@@ -39,6 +39,8 @@ public class gm_bridge extends script.base_script
     public String scene(String q) throws InterruptedException { return handle("scene", q); }
     public String actor(String q) throws InterruptedException { return handle("actor", q); }
     public String narrate(String q) throws InterruptedException { return handle("narrate", q); }
+    public String chronicle(String q) throws InterruptedException { return handle("chronicle", q); }
+    public String situation(String q) throws InterruptedException { return handle("situation", q); }
 
     // Console context has no self: never call base_class helpers that use getSelf() (messageTo, LOG).
     private static String handle(String method, String strParam) throws InterruptedException
