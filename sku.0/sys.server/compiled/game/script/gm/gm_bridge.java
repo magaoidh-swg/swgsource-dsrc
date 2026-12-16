@@ -54,11 +54,12 @@ public class gm_bridge extends script.base_script
     public String place(String q) throws InterruptedException { return handle("place", q); }
     public String weather(String q) throws InterruptedException { return handle("weather", q); }
     public String holiday(String q) throws InterruptedException { return handle("holiday", q); }
+    public String lair(String q) throws InterruptedException { return handle("lair", q); }
 
     /** The protocol this bridge speaks (swg-gamemaster docs/design/gm-bridge-protocol.md). */
     public static final int PROTOCOL = 2;
     /** The version of the bridge's scripts. Raised with every change to the bridge. */
-    public static final int VERSION = 4;
+    public static final int VERSION = 5;
 
     // Console context has no self: never call base_class helpers that use getSelf() (messageTo, LOG).
     private static String handle(String method, String strParam) throws InterruptedException
@@ -101,6 +102,8 @@ public class gm_bridge extends script.base_script
                     return doWeather(id, q);
                 case "holiday":
                     return doHoliday(id, q);
+                case "lair":
+                    return doLair(id, q);
                 case "tell":
                     return doTell(id, q);
                 case "actor":
@@ -1001,6 +1004,97 @@ public class gm_bridge extends script.base_script
             return err(id, "kind: npc or object");
         }
         return ok(id, "objects=" + String.join(",", made));
+    }
+
+    /** The game's lair object (systems.spawning.spawn_base, createTemplate). */
+    public static final String LAIR_TEMPLATE = "object/tangible/lair/npc_lair.iff";
+
+    /**
+     * One of the game's lairs, placed for everyone, with no player: it spawns the creatures of its
+     * lair type at a level and respawns them (systems.npc_lair.npc_lair). It runs on the game server
+     * the request was sent to, which must be the one that runs the scene. Like "world", it is tagged
+     * with WORLD_VAR and the change's id, and it is not saved: the caller places it again after a restart.
+     *   place:  change, scene, x, z, lair (a table of datatables/npc_lair/), level (1 to 90); makes the
+     *           calls the game's spawner makes and answers "objects=<oid>"
+     *   check:  oids; answers "alive=<oid>,..." for the lairs this verb placed that are still there
+     *   remove: oids; destroys those, and the lair's own script takes its creatures with it
+     *           (theme_park.poi.poi_object, OnDestroy); answers "removed=<oid>,..."
+     */
+    private static String doLair(String id, dictionary q) throws InterruptedException
+    {
+        String action = gm_bridge_lib.str(q, "action");
+        if (action.equals("check") || action.equals("remove"))
+        {
+            StringBuilder out = new StringBuilder();
+            for (String part : gm_bridge_lib.str(q, "oids").split(","))
+            {
+                String one = part.trim();
+                if (one.isEmpty())
+                {
+                    continue;
+                }
+                if (!one.matches("[1-9][0-9]{0,18}"))
+                {
+                    return err(id, "bad oid " + one);
+                }
+                obj_id o = getObjIdWithNull(Long.parseLong(one));
+                // only the lairs this verb placed
+                if (!isIdValid(o) || !exists(o) || !hasObjVar(o, WORLD_VAR) || !LAIR_TEMPLATE.equals(getTemplateName(o)))
+                {
+                    continue;
+                }
+                if (action.equals("remove"))
+                {
+                    removePlanetaryMapLocation(o);
+                    destroyObject(o);
+                }
+                out.append(out.length() == 0 ? "" : ",").append(gm_bridge_lib.oidString(o));
+            }
+            return ok(id, (action.equals("check") ? "alive=" : "removed=") + out);
+        }
+        if (!action.equals("place"))
+        {
+            return err(id, "action: place, check or remove");
+        }
+        String scene = gm_bridge_lib.str(q, "scene");
+        if (!scene.equals(getCurrentSceneName()))
+        {
+            return err(id, "this game server runs " + getCurrentSceneName() + ", not " + scene);
+        }
+        String change = gm_bridge_lib.str(q, "change");
+        if (!change.matches("[a-z0-9_-]{1,32}"))
+        {
+            return err(id, "change: [a-z0-9_-]{1,32}");
+        }
+        if (gm_bridge_lib.str(q, "x").isEmpty() || gm_bridge_lib.str(q, "z").isEmpty())
+        {
+            return err(id, "x and z: where on the planet's ground");
+        }
+        if (gm_bridge_lib.str(q, "level").isEmpty())
+        {
+            return err(id, "level: 1 to 90");
+        }
+        // a name, then a table in one fixed folder: a missing one is refused by TreeFile::exists in DataTableManager::open
+        String lairType = gm_bridge_lib.str(q, "lair");
+        if (!lairType.matches("[a-z0-9_]{1,64}") || !dataTableOpen("datatables/npc_lair/" + lairType + ".iff"))
+        {
+            return err(id, "lair: a table of datatables/npc_lair/ (bantha_herd, ...)");
+        }
+        int level = gm_bridge_lib.num(q, "level", 1, 1, 90);
+        float x = gm_bridge_lib.num(q, "x", 0, -8000, 8000);
+        float z = gm_bridge_lib.num(q, "z", 0, -8000, 8000);
+        obj_id lair = createObject(LAIR_TEMPLATE, new location(x, getHeightAtLocation(x, z), z, scene));
+        if (!isIdValid(lair))
+        {
+            return err(id, "the lair could not be created");
+        }
+        setObjVar(lair, WORLD_VAR, change);
+        setObjVar(lair, "spawning.intDifficultyLevel", level);
+        setObjVar(lair, "spawning.lairDifficulty", create.getLairDifficulty(Math.max(1, level - 5), level + 5, level));
+        setObjVar(lair, "spawning.lairType", lairType);
+        // remoteMessageTo, not messageTo: messageTo needs a self
+        remoteMessageTo(lair, "handle_Spawn_Setup_Complete", null, 0, false, null, null);
+        return ok(id, "objects=" + gm_bridge_lib.oidString(lair));
     }
 
     /** Runs on this game server. A player, building or structure is refused; the engine forwards the rest. */
