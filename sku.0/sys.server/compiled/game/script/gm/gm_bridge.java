@@ -51,11 +51,13 @@ public class gm_bridge extends script.base_script
     public String waypoint(String q) throws InterruptedException { return handle("waypoint", q); }
     public String motd(String q) throws InterruptedException { return handle("motd", q); }
     public String resource(String q) throws InterruptedException { return handle("resource", q); }
+    public String place(String q) throws InterruptedException { return handle("place", q); }
+    public String weather(String q) throws InterruptedException { return handle("weather", q); }
 
     /** The protocol this bridge speaks (swg-gamemaster docs/design/gm-bridge-protocol.md). */
     public static final int PROTOCOL = 2;
     /** The version of the bridge's scripts. Raised with every change to the bridge. */
-    public static final int VERSION = 2;
+    public static final int VERSION = 3;
 
     // Console context has no self: never call base_class helpers that use getSelf() (messageTo, LOG).
     private static String handle(String method, String strParam) throws InterruptedException
@@ -92,6 +94,10 @@ public class gm_bridge extends script.base_script
                     return doMotd(id, q);
                 case "resource":
                     return doResource(id, q);
+                case "place":
+                    return doPlace(id, q);
+                case "weather":
+                    return doWeather(id, q);
                 case "tell":
                     return doTell(id, q);
                 case "actor":
@@ -388,6 +394,262 @@ public class gm_bridge extends script.base_script
         }
         return ok(id, "type=" + type + " scene=" + scene + " x=" + Math.round(x) + " z=" + Math.round(z)
                 + " density=" + String.format(java.util.Locale.ROOT, "%.3f", best) + step);
+    }
+
+    // The place check's thresholds, the same as swg-gamemaster's (packages/core/placecheck.ts).
+    private static final float PLACE_WATER_DEPTH = 0.5f;
+    private static final float PLACE_RISE_MAX = 2.5f;
+    private static final float PLACE_PROBE = 3.0f;
+    private static final float PLACE_INSIDE = 0.25f;
+    private static final int PLACE_COVER_ALL = 511;
+    private static final float PLACE_SIGHT_HEIGHT = 1.5f;
+    private static final long PLACE_SEARCH_MS = 400;
+    private static final float[] PLACE_RINGS = { 3f, 6f, 9f, 12f, 15f, 20f, 30f, 40f };
+    private static final float[] PLACE_DX = { 0f, 0.7071f, 1f, 0.7071f, 0f, -0.7071f, -1f, -0.7071f };
+    private static final float[] PLACE_DZ = { 1f, 0.7071f, 0f, -0.7071f, -1f, -0.7071f, 0f, 0.7071f };
+
+    /**
+     * Read-only: is a point a place to stand. No player. It runs on the game server of the scene. The
+     * same questions and the same reply as swg-gamemaster's place checker through eval, so it works
+     * with eval off: scene, pts (1 to 6 points "x,z;x,z", -8000 to 8000), and optionally anchor, an
+     * object in the world here (a character who stands in the open). Answers "scene=<scene> n=<points>"
+     * and, for each point, "p|x|z|h=|w=|d=|r=|c=|n=|b=|v=", then for a bad point the nearest good one
+     * in rings around it as "s|..." ("s|none", or "s|late" after 400 ms), lines escaped as \n.
+     * v: 1 the anchor sees the point 1.5 m above the ground, 0 not, - no anchor (or none here), ? the
+     * game could not say. canSee says yes for an object that does not exist, so the anchor is checked.
+     */
+    private static String doPlace(String id, dictionary q) throws InterruptedException
+    {
+        String scene = gm_bridge_lib.str(q, "scene");
+        if (!scene.equals(getCurrentSceneName()))
+        {
+            return err(id, "this game server runs " + getCurrentSceneName() + ", not " + scene);
+        }
+        String[] asked = gm_bridge_lib.str(q, "pts").split(";");
+        if (asked.length > 6)
+        {
+            return err(id, "pts: 1 to 6 points x,z");
+        }
+        float[][] pts = new float[asked.length][];
+        for (int i = 0; i < asked.length; ++i)
+        {
+            String[] xz = asked[i].split(",");
+            if (xz.length != 2 || !xz[0].trim().matches("-?[0-9]{1,4}(\\.[0-9]{1,16})?") || !xz[1].trim().matches("-?[0-9]{1,4}(\\.[0-9]{1,16})?"))
+            {
+                return err(id, "pts: 1 to 6 points x,z");
+            }
+            pts[i] = new float[] { Float.parseFloat(xz[0].trim()), Float.parseFloat(xz[1].trim()) };
+            if (Math.abs(pts[i][0]) > 8000.0f || Math.abs(pts[i][1]) > 8000.0f)
+            {
+                return err(id, "pts: 1 to 6 points x,z");
+            }
+        }
+        obj_id anchor = null;
+        String from = gm_bridge_lib.str(q, "anchor");
+        if (from.matches("[1-9][0-9]{0,17}"))
+        {
+            obj_id o = getObjIdWithNull(Long.parseLong(from));
+            if (isIdValid(o) && exists(o) && isInWorld(o))
+            {
+                anchor = o;
+            }
+        }
+        long began = System.currentTimeMillis();
+        StringBuilder sb = new StringBuilder();
+        boolean[] bad = new boolean[1];
+        for (float[] p : pts)
+        {
+            sb.append("p|").append(placeFacts(p[0], p[1], scene, anchor, bad)).append('\n');
+            if (!bad[0])
+            {
+                continue;
+            }
+            String near = "s|none";
+            for (int k = 0; k < PLACE_RINGS.length * 8; ++k)
+            {
+                if (System.currentTimeMillis() - began > PLACE_SEARCH_MS)
+                {
+                    near = "s|late";
+                    break;
+                }
+                float px = Math.round(p[0] + PLACE_DX[k % 8] * PLACE_RINGS[k / 8]);
+                float pz = Math.round(p[1] + PLACE_DZ[k % 8] * PLACE_RINGS[k / 8]);
+                if (px < -8000.0f || px > 8000.0f || pz < -8000.0f || pz > 8000.0f)
+                {
+                    continue;
+                }
+                String line = placeFacts(px, pz, scene, anchor, bad);
+                if (!bad[0])
+                {
+                    near = "s|" + line;
+                    break;
+                }
+            }
+            sb.append(near).append('\n');
+        }
+        return ok(id, oneLine("scene=" + scene + " n=" + pts.length + "\n" + sb, 1500));
+    }
+
+    /** One point of the place check, "x|z|h=|w=|d=|r=|c=|n=|b=|v="; bad[0] says whether it is bad. A question that fails is "?". */
+    private static String placeFacts(float px, float pz, String scene, obj_id anchor, boolean[] bad) throws InterruptedException
+    {
+        float h = Float.NaN;
+        try { h = getHeightAtLocation(px, pz); } catch (Throwable t) { }
+        location at = new location(px, Float.isNaN(h) ? 0f : h, pz, scene);
+        int w = -1;
+        try { w = isBelowWater(at) ? 1 : 0; } catch (Throwable t) { }
+        float d = Float.NaN;
+        if (w == 1)
+        {
+            try { d = getWaterTableHeight(at) - h; } catch (Throwable t) { }
+        }
+        float rise = Float.NaN;
+        try
+        {
+            float most = 0f;
+            for (int j = 0; j < 8; ++j)
+            {
+                float sh = getHeightAtLocation(px + PLACE_DX[j] * PLACE_PROBE, pz + PLACE_DZ[j] * PLACE_PROBE);
+                if (Math.abs(sh - h) > most)
+                {
+                    most = Math.abs(sh - h);
+                }
+            }
+            if (!Float.isNaN(h))
+            {
+                rise = most;
+            }
+        }
+        catch (Throwable t) { }
+        // getCoverAtLocation: a collision query of a 4 m sphere at the ground (and the surface's cover), 100 when it hits
+        int c = -1;
+        try
+        {
+            int mask = 0;
+            for (int j = 0; j < 9; ++j)
+            {
+                float sx = j == 8 ? px : px + PLACE_DX[j] * PLACE_PROBE;
+                float sz = j == 8 ? pz : pz + PLACE_DZ[j] * PLACE_PROBE;
+                if (getCoverAtLocation(sx, sz) >= 99.5f)
+                {
+                    mask |= 1 << j;
+                }
+            }
+            c = mask;
+        }
+        catch (Throwable t) { }
+        // the buildings whose bounds reach the point; the one whose centre is nearest for its size
+        int n = -1;
+        String b = "";
+        float inside = Float.MAX_VALUE;
+        try
+        {
+            obj_id[] close = getNonCreaturesInRange(at, 1f);
+            n = 0;
+            for (obj_id o : close == null ? new obj_id[0] : close)
+            {
+                try
+                {
+                    if (!isIdValid(o))
+                    {
+                        continue;
+                    }
+                    location ol = getLocation(o);
+                    if (ol == null || isIdValid(ol.cell))
+                    {
+                        continue;
+                    }
+                    n++;
+                    String tpl = getTemplateName(o);
+                    tpl = tpl == null ? "" : tpl;
+                    if (!isGameObjectTypeOf(getGameObjectType(o), GOT_building) && !tpl.contains("/building/"))
+                    {
+                        continue;
+                    }
+                    float radius = getObjectCollisionRadius(o);
+                    float dist = (float)Math.sqrt((ol.x - px) * (ol.x - px) + (ol.z - pz) * (ol.z - pz));
+                    float share = radius > 0f ? dist / radius : Float.MAX_VALUE / 2f;
+                    if (share < inside)
+                    {
+                        inside = share;
+                        String name = tpl.replace("object/building/", "").replace(".iff", "").replace('|', ' ').replace(':', ' ');
+                        name = name.length() > 40 ? name.substring(name.length() - 40) : name;
+                        b = name + ":" + (Math.round(dist * 10f) / 10f) + ":" + (Math.round(radius * 10f) / 10f);
+                    }
+                }
+                catch (Throwable t) { }
+            }
+        }
+        catch (Throwable t) { }
+        int v = -1;
+        if (anchor != null)
+        {
+            try { v = canSee(anchor, new location(px, (Float.isNaN(h) ? 0f : h) + PLACE_SIGHT_HEIGHT, pz, scene)) ? 1 : 0; } catch (Throwable t) { }
+        }
+        bad[0] = (w == 1 && !(d < PLACE_WATER_DEPTH)) || rise > PLACE_RISE_MAX || (c == PLACE_COVER_ALL && n > 0) || inside <= PLACE_INSIDE || v == 0;
+        return (Math.round(px * 10f) / 10f) + "|" + (Math.round(pz * 10f) / 10f)
+                + "|h=" + (Float.isNaN(h) ? "?" : String.valueOf(Math.round(h * 10f) / 10f))
+                + "|w=" + (w < 0 ? "?" : String.valueOf(w))
+                + "|d=" + (w == 0 ? "-" : Float.isNaN(d) ? "?" : String.valueOf(Math.round(d * 10f) / 10f))
+                + "|r=" + (Float.isNaN(rise) ? "?" : String.valueOf(Math.round(rise * 10f) / 10f))
+                + "|c=" + (c < 0 ? "?" : String.valueOf(c))
+                + "|n=" + (n < 0 ? "?" : String.valueOf(n))
+                + "|b=" + b
+                + "|v=" + (anchor == null ? "-" : v < 0 ? "?" : String.valueOf(v));
+    }
+
+    /** The game's weathers by index (setWeatherData), with the wind the game's /admin setWeather (gm.cmd) gives each. */
+    public static final String[] WEATHERS = { "clear", "mild", "heavy", "severe" };
+    private static final float[] WEATHER_WIND = { 0.01f, 0.02f, 0.52f, 0.95f };
+    /** Script variable on the planet object: the index of the weather this verb last set. */
+    public static final String WEATHER_VAR = "gm_weather";
+
+    /**
+     * A planet's weather, set as the game's /admin setWeather sets it. No player. It runs on the game
+     * server of the scene: setWeatherData sets the weather of this game server's planet. The game does
+     * not save the weather and starts every planet clear; a player gets a change at the next time
+     * sync, within about 30 seconds. No native reads the weather back, so this verb keeps what it set
+     * in a script variable on the planet object, gone with a restart as the weather is.
+     *   get: scene; answers "scene=<scene> weather=<name> by=<verb|start>". by=verb: this verb set it.
+     *        by=start: it has not since this game server started, and the game starts clear. A
+     *        weather set in game with /admin setWeather is not seen.
+     *   set: scene, weather (clear, mild, heavy, severe); answers "set scene=<scene> weather=<name>
+     *        was=<name> by=<verb|start>", was and by being what get answered just before.
+     */
+    private static String doWeather(String id, dictionary q) throws InterruptedException
+    {
+        String action = gm_bridge_lib.str(q, "action");
+        if (!action.equals("get") && !action.equals("set"))
+        {
+            return err(id, "action: get or set");
+        }
+        String scene = gm_bridge_lib.str(q, "scene");
+        if (!scene.equals(getCurrentSceneName()))
+        {
+            return err(id, "this game server runs " + getCurrentSceneName() + ", not " + scene);
+        }
+        obj_id planet = getPlanetByName(scene);
+        if (!isIdValid(planet))
+        {
+            return err(id, "this game server has no " + scene + " planet object");
+        }
+        String by = utils.hasScriptVar(planet, WEATHER_VAR) ? "verb" : "start";
+        String was = WEATHERS[Math.max(0, Math.min(3, utils.getIntScriptVar(planet, WEATHER_VAR)))];
+        if (action.equals("get"))
+        {
+            return ok(id, "scene=" + scene + " weather=" + was + " by=" + by);
+        }
+        int index = java.util.Arrays.asList(WEATHERS).indexOf(gm_bridge_lib.str(q, "weather"));
+        if (index < 0)
+        {
+            return err(id, "weather: clear, mild, heavy or severe");
+        }
+        if (!setWeatherData(index, WEATHER_WIND[index], WEATHER_WIND[index]))
+        {
+            return err(id, "the game could not set the weather");
+        }
+        utils.setScriptVar(planet, WEATHER_VAR, index);
+        return ok(id, "set scene=" + scene + " weather=" + WEATHERS[index] + " was=" + was + " by=" + by);
     }
 
     /**
