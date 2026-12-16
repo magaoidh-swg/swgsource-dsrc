@@ -1,0 +1,376 @@
+package script.gm;
+
+import script.*;
+import script.library.*;
+
+/**
+ * GM bridge actor: an NPC spawned by the "scene" verb. It reports what it senses as "scene" events
+ * and carries out the "actor" verb's actions, sent as "gmActorDo". Contract: swg-mcp
+ * docs/design/gm-bridge-protocol.md.
+ */
+public class gm_actor extends script.base_script
+{
+    public gm_actor()
+    {
+    }
+
+    public static final String VAR = "gm_actor";
+    public static final String VOLUME = "gmActorNear";
+    public static final float NEAR_RANGE = 16.0f;
+    public static final int TEXT_MAX = 400;
+    // minimum seconds between two "heard" events from one actor
+    public static final int HEARD_GAP = 1;
+
+    private static void event(obj_id self, String kind, obj_id who, String text) throws InterruptedException
+    {
+        StringBuilder sb = new StringBuilder(",\"scene\":").append(gm_bridge_lib.json(getStringObjVar(self, VAR + ".scene")));
+        sb.append(",\"actor\":").append(gm_bridge_lib.json(gm_bridge_lib.oidString(self)));
+        sb.append(",\"kind\":").append(gm_bridge_lib.json(kind));
+        if (isIdValid(who))
+        {
+            sb.append(",\"who\":").append(gm_bridge_lib.json(isPlayer(who) ? getPlayerName(who) : getName(who)));
+            sb.append(",\"who_oid\":").append(gm_bridge_lib.json(gm_bridge_lib.oidString(who)));
+        }
+        if (text != null)
+        {
+            sb.append(",\"text\":").append(gm_bridge_lib.json(text.length() > TEXT_MAX ? text.substring(0, TEXT_MAX) : text));
+        }
+        gm_bridge_lib.writeEvent("scene", sb.toString());
+    }
+
+    public int OnAttach(obj_id self) throws InterruptedException
+    {
+        createTriggerVolume(VOLUME, NEAR_RANGE, true);
+        return SCRIPT_CONTINUE;
+    }
+
+    public int OnHearSpeech(obj_id self, obj_id speaker, String text) throws InterruptedException
+    {
+        if (!isPlayer(speaker) || text == null || text.isEmpty())
+        {
+            return SCRIPT_CONTINUE;
+        }
+        int now = getGameTime();
+        if (utils.hasScriptVar(self, VAR + ".heard") && now - utils.getIntScriptVar(self, VAR + ".heard") < HEARD_GAP)
+        {
+            return SCRIPT_CONTINUE;
+        }
+        utils.setScriptVar(self, VAR + ".heard", now);
+        event(self, "heard", speaker, text);
+        return SCRIPT_CONTINUE;
+    }
+
+    public int OnTriggerVolumeEntered(obj_id self, String volumeName, obj_id breacher) throws InterruptedException
+    {
+        if (VOLUME.equals(volumeName) && isPlayer(breacher))
+        {
+            event(self, "near", breacher, null);
+            react(self, "near", breacher);
+        }
+        return SCRIPT_CONTINUE;
+    }
+
+    public int OnTriggerVolumeExited(obj_id self, String volumeName, obj_id breacher) throws InterruptedException
+    {
+        if (VOLUME.equals(volumeName) && isPlayer(breacher))
+        {
+            event(self, "left", breacher, null);
+        }
+        return SCRIPT_CONTINUE;
+    }
+
+    /** One event per threshold: the first hit, half health, a quarter. */
+    public int OnCreatureDamaged(obj_id self, obj_id attacker, obj_id weapon, int[] damage) throws InterruptedException
+    {
+        int max = getMaxHealth(self);
+        int pct = max > 0 ? getHealth(self) * 100 / max : 100;
+        int stage = pct <= 25 ? 3 : pct <= 50 ? 2 : 1;
+        int seen = utils.hasScriptVar(self, VAR + ".stage") ? utils.getIntScriptVar(self, VAR + ".stage") : 0;
+        if (stage <= seen)
+        {
+            return SCRIPT_CONTINUE;
+        }
+        utils.setScriptVar(self, VAR + ".stage", stage);
+        String[] kinds = { "attacked", "half", "low" };
+        for (int s = seen + 1; s <= stage; ++s)
+        {
+            event(self, kinds[s - 1], attacker, null);
+            react(self, kinds[s - 1], attacker);
+        }
+        return SCRIPT_CONTINUE;
+    }
+
+    public int OnIncapacitated(obj_id self, obj_id attacker) throws InterruptedException
+    {
+        defeated(self, attacker);
+        return SCRIPT_CONTINUE;
+    }
+
+    public int OnDeath(obj_id self, obj_id killer, obj_id corpseId) throws InterruptedException
+    {
+        defeated(self, killer);
+        return SCRIPT_CONTINUE;
+    }
+
+    private static void defeated(obj_id self, obj_id by) throws InterruptedException
+    {
+        if (utils.hasScriptVar(self, VAR + ".defeated"))
+        {
+            return;
+        }
+        utils.setScriptVar(self, VAR + ".defeated", 1);
+        if (hasObjVar(self, VAR + ".react.defeated.say"))
+        {
+            chat.chat(self, getStringObjVar(self, VAR + ".react.defeated.say"));
+        }
+        event(self, "defeated", by, null);
+    }
+
+    public int OnGiveItem(obj_id self, obj_id item, obj_id giver) throws InterruptedException
+    {
+        if (isPlayer(giver))
+        {
+            event(self, "gift", giver, getTemplateName(item));
+        }
+        return SCRIPT_CONTINUE;
+    }
+
+    public int OnSawEmote(obj_id self, obj_id performer, String emote) throws InterruptedException
+    {
+        if (isPlayer(performer) && getLookAtTarget(performer) == self)
+        {
+            event(self, "emote", performer, emote);
+        }
+        return SCRIPT_CONTINUE;
+    }
+
+    public int gmActorExpire(obj_id self, dictionary params) throws InterruptedException
+    {
+        event(self, "expired", null, null);
+        destroyObject(self);
+        return SCRIPT_CONTINUE;
+    }
+
+    /** A reaction loaded in advance: say a line, then one action. Runs with no round trip to the agent. */
+    private static void react(obj_id self, String when, obj_id who) throws InterruptedException
+    {
+        String base = VAR + ".react." + when;
+        if (hasObjVar(self, base + ".say"))
+        {
+            chat.chat(self, getStringObjVar(self, base + ".say"));
+        }
+        if (hasObjVar(self, base + ".then"))
+        {
+            String[] detail = new String[1];
+            act(self, getStringObjVar(self, base + ".then"), who, new dictionary(), detail);
+            event(self, "reacted", who, when + ": " + detail[0]);
+        }
+    }
+
+    public int gmActorDo(obj_id self, dictionary p) throws InterruptedException
+    {
+        String id = p.getString("id");
+        String[] detail = new String[1];
+        boolean ok;
+        try
+        {
+            obj_id target = p.containsKey("target_oid") ? getObjIdWithNull(Long.parseLong(p.getString("target_oid"))) : null;
+            if (isIdValid(target) && (!exists(target) || getDistance(self, target) > 200.0f || getDistance(self, target) < 0.0f))
+            {
+                ok = false;
+                detail[0] = "target is not within 200 m of the actor";
+            }
+            else
+            {
+                ok = act(self, gm_bridge_lib.str(p, "do"), target, p, detail);
+            }
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            ok = false;
+            detail[0] = "exception: " + t;
+        }
+        gm_bridge_lib.writeResult(id, ok, null, detail[0], null);
+        return SCRIPT_CONTINUE;
+    }
+
+    private static boolean needTarget(obj_id target, String[] detail)
+    {
+        if (isIdValid(target))
+        {
+            return true;
+        }
+        detail[0] = "this action needs target (an online player near the actor)";
+        return false;
+    }
+
+    private static boolean act(obj_id self, String action, obj_id target, dictionary p, String[] detail) throws InterruptedException
+    {
+        String text = p.getString("text") == null ? "" : p.getString("text").trim();
+        switch (action)
+        {
+            case "say":
+                if (text.isEmpty() || text.length() > TEXT_MAX)
+                {
+                    detail[0] = "text: 1 to " + TEXT_MAX + " characters";
+                    return false;
+                }
+                if (isIdValid(target))
+                {
+                    faceTo(self, target);
+                }
+                chat.chat(self, pgc_quests.useFilteredQuestText(text));
+                detail[0] = "said";
+                return true;
+            case "emote":
+                if (!text.matches("[a-z0-9_]{1,40}"))
+                {
+                    detail[0] = "text: an animation name ([a-z0-9_]{1,40})";
+                    return false;
+                }
+                ai_lib.doAction(self, text);
+                detail[0] = "animation " + text;
+                return true;
+            case "mood":
+                if (!text.matches("[a-z0-9_]{1,40}"))
+                {
+                    detail[0] = "text: a mood name ([a-z0-9_]{1,40})";
+                    return false;
+                }
+                ai_lib.setMood(self, text);
+                detail[0] = "mood " + text;
+                return true;
+            case "name":
+                if (text.isEmpty() || text.length() > 40)
+                {
+                    detail[0] = "text: 1 to 40 characters";
+                    return false;
+                }
+                setName(self, pgc_quests.useFilteredQuestText(text));
+                detail[0] = "named";
+                return true;
+            case "move":
+            {
+                location to = isIdValid(target) ? getLocation(target) : getLocation(self);
+                if (!isIdValid(target))
+                {
+                    to.x += gm_bridge_lib.num(p, "dx", 0, -100, 100);
+                    to.z += gm_bridge_lib.num(p, "dz", 0, -100, 100);
+                }
+                ai_lib.aiStopFollowing(self);
+                if (gm_bridge_lib.str(p, "run").equals("1"))
+                {
+                    setMovementRun(self);
+                }
+                else
+                {
+                    setMovementWalk(self);
+                }
+                pathTo(self, to);
+                detail[0] = "moving to " + (int)to.x + " " + (int)to.z;
+                return true;
+            }
+            case "follow":
+                if (!needTarget(target, detail))
+                {
+                    return false;
+                }
+                ai_lib.aiFollow(self, target);
+                detail[0] = "following";
+                return true;
+            case "stay":
+                ai_lib.aiStopFollowing(self);
+                stop(self);
+                detail[0] = "staying";
+                return true;
+            case "face":
+                if (!needTarget(target, detail))
+                {
+                    return false;
+                }
+                faceTo(self, target);
+                detail[0] = "facing";
+                return true;
+            case "attack":
+                if (!needTarget(target, detail))
+                {
+                    return false;
+                }
+                setInvulnerable(self, false);
+                ai_lib.aiStopFollowing(self);
+                startCombat(self, target);
+                addHate(self, target, 1000.0f);
+                detail[0] = "attacking";
+                return true;
+            case "calm":
+                stopCombat(self);
+                clearHateList(self);
+                setInvulnerable(self, true);
+                detail[0] = "stood down, cannot be attacked";
+                return true;
+            case "flee":
+            {
+                stopCombat(self);
+                clearHateList(self);
+                setInvulnerable(self, true);
+                setMovementRun(self);
+                if (isIdValid(target))
+                {
+                    flee(self, target, 60.0f, 90.0f);
+                }
+                else
+                {
+                    location away = utils.getRandomAwayLocation(getLocation(self), 60.0f, 90.0f);
+                    pathTo(self, away);
+                }
+                messageTo(self, "gmActorExpire", null, 20, false);
+                detail[0] = "fleeing, gone in 20 s";
+                return true;
+            }
+            case "react":
+            {
+                String when = gm_bridge_lib.str(p, "when");
+                String then = gm_bridge_lib.str(p, "then");
+                if (!when.matches("near|attacked|half|low|defeated"))
+                {
+                    detail[0] = "when: near, attacked, half, low or defeated";
+                    return false;
+                }
+                if (!then.isEmpty() && (when.equals("defeated") || !then.matches("attack|calm|flee|leave")))
+                {
+                    detail[0] = "then: attack, calm, flee or leave (none for defeated)";
+                    return false;
+                }
+                if (text.length() > TEXT_MAX || (text.isEmpty() && then.isEmpty()))
+                {
+                    detail[0] = "give text (up to " + TEXT_MAX + " characters), then, or both";
+                    return false;
+                }
+                String base = VAR + ".react." + when;
+                removeObjVar(self, base);
+                if (!text.isEmpty())
+                {
+                    setObjVar(self, base + ".say", pgc_quests.useFilteredQuestText(text));
+                }
+                if (!then.isEmpty())
+                {
+                    setObjVar(self, base + ".then", then);
+                }
+                detail[0] = "reaction set for " + when;
+                return true;
+            }
+            case "leave":
+                detail[0] = "left";
+                event(self, "left_scene", null, null);
+                destroyObject(self);
+                return true;
+            default:
+                detail[0] = "do: say, emote, mood, name, move, follow, stay, face, attack, calm, flee, react or leave";
+                return false;
+        }
+    }
+}

@@ -36,6 +36,9 @@ public class gm_bridge extends script.base_script
     public String destroy(String q) throws InterruptedException { return handle("destroy", q); }
     public String tell(String q) throws InterruptedException { return handle("tell", q); }
     public String eval(String q) throws InterruptedException { return handle("eval", q); }
+    public String scene(String q) throws InterruptedException { return handle("scene", q); }
+    public String actor(String q) throws InterruptedException { return handle("actor", q); }
+    public String narrate(String q) throws InterruptedException { return handle("narrate", q); }
 
     // Console context has no self: never call base_class helpers that use getSelf() (messageTo, LOG).
     private static String handle(String method, String strParam) throws InterruptedException
@@ -60,6 +63,8 @@ public class gm_bridge extends script.base_script
                     return doDestroy(id, q);
                 case "tell":
                     return doTell(id, q);
+                case "actor":
+                    return doActor(id, q);
                 case "broadcast":
                     // galaxy-wide needs no player; planet and area go to the named player's server
                     if (gm_bridge_lib.str(q, "scope").equals("galaxy"))
@@ -175,6 +180,31 @@ public class gm_bridge extends script.base_script
         }
         String detail = "destroy requested for " + destroyed.size() + " object(s)" + (refused.length() > 0 ? "; refused:" + refused : "");
         gm_bridge_lib.writeResult(id, !destroyed.isEmpty() || refused.length() == 0, null, detail, destroyed);
+        return ok(id, "accepted");
+    }
+
+    /** Hand an action to gm.gm_actor on the actor's server; target is an online player's first name. */
+    private static String doActor(String id, dictionary q) throws InterruptedException
+    {
+        String oid = gm_bridge_lib.str(q, "oid");
+        if (!oid.matches("[1-9][0-9]{0,18}"))
+        {
+            return err(id, "missing or bad oid");
+        }
+        String target = gm_bridge_lib.str(q, "target").toLowerCase();
+        if (!target.isEmpty())
+        {
+            obj_id player = getPlayerIdFromFirstName(target);
+            if (!isIdValid(player) || !isPlayerConnected(player))
+            {
+                return err(id, "target is not an online player");
+            }
+            q.put("target_oid", gm_bridge_lib.oidString(player));
+        }
+        if (!remoteMessageTo(getObjIdWithNull(Long.parseLong(oid)), "gmActorDo", q.pack(), 0, false, null, null))
+        {
+            return err(id, "messageTo failed");
+        }
         return ok(id, "accepted");
     }
 

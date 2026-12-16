@@ -106,6 +106,12 @@ public class gm_bridge_player extends script.base_script
                 case "qatool":
                     ok = doQatool(self, p, detail);
                     break;
+                case "scene":
+                    ok = doScene(self, p, detail, objects);
+                    break;
+                case "narrate":
+                    ok = doNarrate(self, p, detail);
+                    break;
                 case "eval":
                     ok = gm_bridge_lib.runEval(gm_bridge_lib.str(p, "class"), self, p, detail);
                     break;
@@ -123,7 +129,7 @@ public class gm_bridge_player extends script.base_script
             ok = false;
             detail[0] = "exception: " + t;
         }
-        boolean hasObjects = verb.equals("grant") || verb.equals("spawn");
+        boolean hasObjects = verb.equals("grant") || verb.equals("spawn") || verb.equals("scene");
         gm_bridge_lib.writeResult(id, ok, getPlayerName(self), detail[0], hasObjects ? objects : null);
         return SCRIPT_CONTINUE;
     }
@@ -788,6 +794,121 @@ public class gm_bridge_player extends script.base_script
         detail[0] = "spawned " + mobile + " x" + objects.size() + (objects.size() < count ? " of " + count + " (unknown mobile or create failed)" : "")
                 + (level > 0 ? " level " + level : "") + (indoors ? " (indoors, no scatter)" : "");
         return !objects.isEmpty();
+    }
+
+    /** Spawn actors for a scene near the player: NPCs with gm.gm_actor attached that remove themselves after a time. */
+    private boolean doScene(obj_id self, dictionary p, String[] detail, List<String> objects) throws InterruptedException
+    {
+        String scene = gm_bridge_lib.str(p, "scene");
+        String mobile = gm_bridge_lib.str(p, "mobile");
+        String name = gm_bridge_lib.str(p, "name");
+        if (!scene.matches("[a-z0-9_-]{1,32}"))
+        {
+            detail[0] = "scene: [a-z0-9_-]{1,32}";
+            return false;
+        }
+        if (name.length() > 40)
+        {
+            detail[0] = "name: up to 40 characters";
+            return false;
+        }
+        int count = gm_bridge_lib.num(p, "count", 1, 1, 6);
+        int radius = gm_bridge_lib.num(p, "radius", 6, 0, 60);
+        int level = gm_bridge_lib.num(p, "level", -1, 1, 90);
+        int minutes = gm_bridge_lib.num(p, "minutes", 30, 1, 180);
+        boolean hold = !gm_bridge_lib.str(p, "hold").equals("0");
+        location here = getLocation(self);
+        boolean indoors = isIdValid(here.cell);
+        for (int i = 0; i < count; ++i)
+        {
+            location at = new location(here);
+            if (!indoors && radius > 0)
+            {
+                at = utils.getRandomAwayLocation(at, Math.min(2.0f, radius), (float)radius);
+            }
+            obj_id mob = create.object(mobile, at, level);
+            if (!isIdValid(mob))
+            {
+                break;
+            }
+            setObjVar(mob, gm_actor.VAR + ".scene", scene);
+            if (!name.isEmpty())
+            {
+                setName(mob, pgc_quests.useFilteredQuestText(name));
+            }
+            if (hold)
+            {
+                setInvulnerable(mob, true);
+                ai_lib.setDefaultCalmBehavior(mob, ai_lib.BEHAVIOR_SENTINEL);
+            }
+            attachScript(mob, "gm.gm_actor");
+            messageTo(mob, "gmActorExpire", null, minutes * 60, false);
+            faceTo(mob, self);
+            objects.add(gm_bridge_lib.oidString(mob));
+        }
+        detail[0] = "scene " + scene + ": " + mobile + " x" + objects.size() + (objects.size() < count ? " of " + count + " (unknown mobile or create failed)" : "")
+                + (hold ? ", holding (cannot be attacked until told to attack)" : "") + ", gone in " + minutes + " min";
+        return !objects.isEmpty();
+    }
+
+    /** Free text to the player: a system message, a pop-up, a comm call or a mail. */
+    private static boolean doNarrate(obj_id self, dictionary p, String[] detail) throws InterruptedException
+    {
+        String how = gm_bridge_lib.str(p, "how");
+        String text = p.getString("text") == null ? "" : p.getString("text").trim();
+        String title = gm_bridge_lib.str(p, "title");
+        int max = how.equals("message") ? 400 : how.equals("comm") ? 500 : 2000;
+        if (text.isEmpty() || text.length() > max)
+        {
+            detail[0] = "text: 1 to " + max + " characters for " + how;
+            return false;
+        }
+        if (title.length() > 60)
+        {
+            detail[0] = "title: up to 60 characters";
+            return false;
+        }
+        text = pgc_quests.useFilteredQuestText(text);
+        switch (how)
+        {
+            case "message":
+                sendSystemMessageTestingOnly(self, text);
+                detail[0] = "system message sent";
+                return true;
+            case "box":
+                sui.msgbox(self, self, text, sui.OK_ONLY, title.isEmpty() ? " " : title, sui.MSG_NORMAL, "noHandler");
+                detail[0] = "pop-up shown";
+                return true;
+            case "comm":
+            {
+                String portrait = gm_bridge_lib.str(p, "portrait");
+                if (!portrait.isEmpty() && !portrait.matches("object/[a-z0-9_/]{1,120}\\.iff"))
+                {
+                    detail[0] = "portrait: a server object template (object/....iff)";
+                    return false;
+                }
+                prose_package pp = prose.getPackage(new string_id("saga_system", "holocron_string_message"), self, self);
+                prose.setTO(pp, text);
+                commPlayers(self, portrait.isEmpty() ? null : portrait, null, (float)gm_bridge_lib.num(p, "seconds", 12, 3, 60), self, pp);
+                detail[0] = "comm call sent";
+                return true;
+            }
+            case "mail":
+            {
+                String from = gm_bridge_lib.str(p, "from");
+                if (!from.matches("[A-Za-z][A-Za-z '-]{1,30}"))
+                {
+                    detail[0] = "from: a sender name of letters, 2 to 31 characters";
+                    return false;
+                }
+                chatSendPersistentMessage(from, self, title.isEmpty() ? "(no subject)" : title, text, null);
+                detail[0] = "mail sent";
+                return true;
+            }
+            default:
+                detail[0] = "how: message, box, comm or mail";
+                return false;
+        }
     }
 
     private boolean doQatool(obj_id self, dictionary p, String[] detail) throws InterruptedException
