@@ -19,6 +19,8 @@ public class gm_bridge extends script.base_script
     }
 
     public String ping(String q) throws InterruptedException { return handle("ping", q); }
+    public String world(String q) throws InterruptedException { return handle("world", q); }
+    public String wake(String q) throws InterruptedException { return handle("wake", q); }
     public String whois(String q) throws InterruptedException { return handle("whois", q); }
     public String inspect(String q) throws InterruptedException { return handle("inspect", q); }
     public String quest(String q) throws InterruptedException { return handle("quest", q); }
@@ -64,6 +66,10 @@ public class gm_bridge extends script.base_script
                     return doWhois(id, q);
                 case "destroy":
                     return doDestroy(id, q);
+                case "world":
+                    return doWorld(id, q);
+                case "wake":
+                    return doWake(id, q);
                 case "tell":
                     return doTell(id, q);
                 case "actor":
@@ -149,6 +155,256 @@ public class gm_bridge extends script.base_script
             return err(id, "messageTo failed");
         }
         return ok(id, "accepted");
+    }
+
+    /**
+     * Write a "story" event: a player who has an open story with the game master is back in the
+     * game. The service that keeps the stories asks for it; whatever carries the agent's
+     * conversation reads the events file and wakes the agent. Nothing in the game changes.
+     */
+    private static String doWake(String id, dictionary q) throws InterruptedException
+    {
+        String player = gm_bridge_lib.str(q, "player").toLowerCase();
+        String story = gm_bridge_lib.str(q, "story");
+        String title = gm_bridge_lib.str(q, "title");
+        if (!player.matches("[a-z'-]{2,40}"))
+        {
+            return err(id, "player: a character's first name");
+        }
+        if (!story.matches("[a-z0-9-]{3,60}"))
+        {
+            return err(id, "story: a story id");
+        }
+        if (title.length() > 80)
+        {
+            return err(id, "title: up to 80 characters");
+        }
+        gm_bridge_lib.writeEvent("story", ",\"kind\":\"returned\",\"player\":" + gm_bridge_lib.json(player) + ",\"story\":" + gm_bridge_lib.json(story)
+                + ",\"title\":" + gm_bridge_lib.json(title));
+        return ok(id, "written");
+    }
+
+    /** Marks what the "world" verb placed; its value is the id of the change it belongs to. */
+    public static final String WORLD_VAR = "gm_world";
+    /** The unseen object that keeps the characters of an npc change. */
+    public static final String KEEPER_TEMPLATE = "object/tangible/ground_spawning/patrol_waypoint.iff";
+
+    /**
+     * Characters and objects placed for everyone, with no player. It runs on the game server the
+     * request was sent to, which must be the one that runs the scene. Nothing it makes is saved:
+     * the caller remembers what it placed and places it again after a restart.
+     *   place: kind=npc|object, change, scene, x, z; answers "objects=<oid>" and, for characters,
+     *          "actors=<oid>,<oid>". The object of an npc change is its keeper (gm.gm_world), which
+     *          is not seen in the game: it spawns the characters and puts back the defeated.
+     *   check: oids; answers "alive=<oid>,..." for those that are still there
+     *   remove: oids; destroys those this verb placed (a keeper takes its characters with it);
+     *          answers "removed=<oid>,..."
+     *   gcw:   side=imperial|rebel, points, and region (a war score category) or scene, x, z (the
+     *          war region at that point); adds the points and answers "region=<name> imperial=<percent>".
+     *          The game saves the score and lets it decay; guards, patrols and banners that read
+     *          it follow at their next spawn or check. To take it back, add the same to the other side.
+     */
+    private static String doWorld(String id, dictionary q) throws InterruptedException
+    {
+        String action = gm_bridge_lib.str(q, "action");
+        if (action.equals("check") || action.equals("remove"))
+        {
+            StringBuilder out = new StringBuilder();
+            for (String part : gm_bridge_lib.str(q, "oids").split(","))
+            {
+                String one = part.trim();
+                if (one.isEmpty())
+                {
+                    continue;
+                }
+                if (!one.matches("[1-9][0-9]{0,18}"))
+                {
+                    return err(id, "bad oid " + one);
+                }
+                obj_id o = getObjIdWithNull(Long.parseLong(one));
+                // only what this verb placed
+                if (!isIdValid(o) || !exists(o) || !hasObjVar(o, WORLD_VAR))
+                {
+                    continue;
+                }
+                if (action.equals("remove"))
+                {
+                    if (hasScript(o, "gm.gm_world"))
+                    {
+                        // its OnDestroy does the same; done here too, so nothing depends on that trigger
+                        for (obj_id kid : gm_world.kids(o))
+                        {
+                            if (isIdValid(kid) && exists(kid) && !isDead(kid))
+                            {
+                                destroyObject(kid);
+                            }
+                        }
+                    }
+                    destroyObject(o);
+                }
+                out.append(out.length() == 0 ? "" : ",").append(gm_bridge_lib.oidString(o));
+            }
+            return ok(id, (action.equals("check") ? "alive=" : "removed=") + out);
+        }
+        if (action.equals("gcw"))
+        {
+            String side = gm_bridge_lib.str(q, "side");
+            if (!side.equals("imperial") && !side.equals("rebel"))
+            {
+                return err(id, "side: imperial or rebel");
+            }
+            int points = gm_bridge_lib.num(q, "points", 0, 1, 50000);
+            if (gm_bridge_lib.str(q, "points").isEmpty())
+            {
+                return err(id, "points: 1 to 50000");
+            }
+            String category = gm_bridge_lib.str(q, "region");
+            if (category.isEmpty())
+            {
+                // the war region at a point: only the game server that runs the planet knows its regions
+                String where = gm_bridge_lib.str(q, "scene");
+                if (!where.equals(getCurrentSceneName()))
+                {
+                    return err(id, "this game server runs " + getCurrentSceneName() + ", not " + where);
+                }
+                if (gm_bridge_lib.str(q, "x").isEmpty() || gm_bridge_lib.str(q, "z").isEmpty())
+                {
+                    return err(id, "region, or x and z: which war region");
+                }
+                float px = gm_bridge_lib.num(q, "x", 0, -8000, 8000);
+                float pz = gm_bridge_lib.num(q, "z", 0, -8000, 8000);
+                region[] here = getRegionsAtPoint(new location(px, 0.0f, pz, where));
+                if (here != null)
+                {
+                    for (region r : here)
+                    {
+                        if (r != null && r.getName() != null && r.getName().startsWith("gcw_region"))
+                        {
+                            category = r.getName();
+                            break;
+                        }
+                    }
+                }
+                if (category.isEmpty())
+                {
+                    return err(id, "no war region at that point");
+                }
+            }
+            if (!category.matches("[a-z0-9_]{3,64}") || dataTableSearchColumnForString(category, "CategoryName", "datatables/gcw/gcw_score_category.iff") < 0)
+            {
+                return err(id, "region: not a war score category (gcw_region_<planet>_<n>)");
+            }
+            if (side.equals("imperial"))
+            {
+                adjustGcwImperialScore("gm_bridge", null, category, points);
+            }
+            else
+            {
+                adjustGcwRebelScore("gm_bridge", null, category, points);
+            }
+            return ok(id, "region=" + category + " imperial=" + getGcwImperialScorePercentile(category));
+        }
+        if (!action.equals("place"))
+        {
+            return err(id, "action: place, check, remove or gcw");
+        }
+        String scene = gm_bridge_lib.str(q, "scene");
+        if (!scene.equals(getCurrentSceneName()))
+        {
+            return err(id, "this game server runs " + getCurrentSceneName() + ", not " + scene);
+        }
+        String change = gm_bridge_lib.str(q, "change");
+        if (!change.matches("[a-z0-9_-]{1,32}"))
+        {
+            return err(id, "change: [a-z0-9_-]{1,32}");
+        }
+        String name = gm_bridge_lib.str(q, "name");
+        if (name.length() > 40)
+        {
+            return err(id, "name: up to 40 characters");
+        }
+        if (gm_bridge_lib.str(q, "x").isEmpty() || gm_bridge_lib.str(q, "z").isEmpty())
+        {
+            return err(id, "x and z: where on the planet's ground");
+        }
+        float x = gm_bridge_lib.num(q, "x", 0, -8000, 8000);
+        float z = gm_bridge_lib.num(q, "z", 0, -8000, 8000);
+        int yaw = gm_bridge_lib.num(q, "yaw", 0, -180, 360);
+        location center = new location(x, getHeightAtLocation(x, z), z, scene);
+        List<String> made = new ArrayList<>();
+        String kind = gm_bridge_lib.str(q, "kind");
+        if (kind.equals("object"))
+        {
+            String template = gm_bridge_lib.str(q, "template");
+            if (!template.matches("object/(static|tangible)/[a-z0-9_/]{1,140}\\.iff"))
+            {
+                return err(id, "template: object/static/....iff or object/tangible/....iff");
+            }
+            obj_id o = createObject(template, center);
+            if (!isIdValid(o))
+            {
+                return err(id, "the object could not be created (unknown template?)");
+            }
+            if (!name.isEmpty())
+            {
+                setName(o, name);
+            }
+            setYaw(o, yaw);
+            setObjVar(o, WORLD_VAR, change);
+            made.add(gm_bridge_lib.oidString(o));
+        }
+        else if (kind.equals("npc"))
+        {
+            String mobile = gm_bridge_lib.str(q, "mobile");
+            if (!mobile.matches("[a-z0-9_]{1,64}"))
+            {
+                return err(id, "mobile: a creature name");
+            }
+            String mood = gm_bridge_lib.str(q, "mood");
+            if (!mood.isEmpty() && !mood.matches("[a-z0-9_]{1,40}"))
+            {
+                return err(id, "mood: [a-z0-9_]{1,40}");
+            }
+            // A creature cannot be created from here (the console has no script context), so an
+            // unseen keeper is placed and its own script spawns and keeps the characters.
+            obj_id keeper = createObject(KEEPER_TEMPLATE, center);
+            if (!isIdValid(keeper))
+            {
+                return err(id, "the keeper object could not be created");
+            }
+            setObjVar(keeper, WORLD_VAR, change);
+            setObjVar(keeper, gm_world.VAR + ".mobile", mobile);
+            setObjVar(keeper, gm_world.VAR + ".name", name);
+            setObjVar(keeper, gm_world.VAR + ".mood", mood);
+            setObjVar(keeper, gm_world.VAR + ".count", gm_bridge_lib.num(q, "count", 1, 1, 8));
+            setObjVar(keeper, gm_world.VAR + ".radius", gm_bridge_lib.num(q, "radius", 0, 0, 60));
+            setObjVar(keeper, gm_world.VAR + ".level", gm_bridge_lib.num(q, "level", 0, 0, 90));
+            setObjVar(keeper, gm_world.VAR + ".yaw", yaw);
+            setObjVar(keeper, gm_world.VAR + ".respawn", gm_bridge_lib.num(q, "respawn", 300, 30, 3600));
+            setObjVar(keeper, gm_world.VAR + ".attackable", gm_bridge_lib.str(q, "attackable").equals("1") ? 1 : 0);
+            setObjVar(keeper, gm_world.VAR + ".wander", gm_bridge_lib.str(q, "wander").equals("1") ? 1 : 0);
+            setObjVar(keeper, gm_world.VAR + ".listens", gm_bridge_lib.str(q, "listens").equals("1") ? 1 : 0);
+            attachScript(keeper, "gm.gm_world");
+            StringBuilder actors = new StringBuilder();
+            for (obj_id kid : gm_world.kids(keeper))
+            {
+                if (isIdValid(kid))
+                {
+                    actors.append(actors.length() == 0 ? "" : ",").append(gm_bridge_lib.oidString(kid));
+                }
+            }
+            if (actors.length() == 0)
+            {
+                destroyObject(keeper);
+                return err(id, "the character could not be created (unknown mobile?)");
+            }
+            return ok(id, "objects=" + gm_bridge_lib.oidString(keeper) + " actors=" + actors);
+        }
+        else
+        {
+            return err(id, "kind: npc or object");
+        }
+        return ok(id, "objects=" + String.join(",", made));
     }
 
     /** Runs on this game server. A player, building or structure is refused; the engine forwards the rest. */
