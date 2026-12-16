@@ -109,6 +109,9 @@ public class gm_bridge_player extends script.base_script
                 case "scene":
                     ok = doScene(self, p, detail, objects);
                     break;
+                case "prop":
+                    ok = doProp(self, p, detail, objects);
+                    break;
                 case "narrate":
                     ok = doNarrate(self, p, detail);
                     break;
@@ -139,7 +142,7 @@ public class gm_bridge_player extends script.base_script
             ok = false;
             detail[0] = "exception: " + t;
         }
-        boolean hasObjects = verb.equals("grant") || verb.equals("spawn") || verb.equals("scene") || verb.equals("chronicle");
+        boolean hasObjects = verb.equals("grant") || verb.equals("spawn") || verb.equals("scene") || verb.equals("chronicle") || verb.equals("prop");
         gm_bridge_lib.writeResult(id, ok, getPlayerName(self), detail[0], hasObjects ? objects : null);
         return SCRIPT_CONTINUE;
     }
@@ -804,6 +807,62 @@ public class gm_bridge_player extends script.base_script
         detail[0] = "spawned " + mobile + " x" + objects.size() + (objects.size() < count ? " of " + count + " (unknown mobile or create failed)" : "")
                 + (level > 0 ? " level " + level : "") + (indoors ? " (indoors, no scatter)" : "");
         return !objects.isEmpty();
+    }
+
+    /** Place an object for this player to find: gm.gm_prop reports the find and completes the chronicle task it belongs to. */
+    private boolean doProp(obj_id self, dictionary p, String[] detail, List<String> objects) throws InterruptedException
+    {
+        String template = gm_bridge_lib.str(p, "template");
+        String name = gm_bridge_lib.str(p, "name");
+        String text = gm_bridge_lib.str(p, "text");
+        String chronicle = gm_bridge_lib.str(p, "chronicle");
+        if (!template.matches("object/[a-z0-9_/]{1,150}\\.iff"))
+        {
+            detail[0] = "template: a server object template, object/....iff";
+            return false;
+        }
+        if (name.isEmpty() || name.length() > 40 || text.length() > 300)
+        {
+            detail[0] = "name: 1 to 40 characters; text: up to 300";
+            return false;
+        }
+        if (!chronicle.isEmpty() && !isIdValid(activeChronicle(self, chronicle)))
+        {
+            detail[0] = "chronicle: not one of this player's active chronicles (the chronicle verb's status lists them)";
+            return false;
+        }
+        location at = getLocation(self);
+        if (!gm_bridge_lib.str(p, "x").isEmpty() && !gm_bridge_lib.str(p, "z").isEmpty())
+        {
+            // a place on this planet's ground, anywhere on it
+            float x = gm_bridge_lib.num(p, "x", 0, -8000, 8000);
+            float z = gm_bridge_lib.num(p, "z", 0, -8000, 8000);
+            at = new location(x, getHeightAtLocation(x, z), z, getCurrentSceneName());
+        }
+        else if (!isIdValid(at.cell))
+        {
+            at = utils.getRandomAwayLocation(at, 2.0f, 4.0f);
+        }
+        obj_id made = createObject(template, at);
+        if (!isIdValid(made))
+        {
+            detail[0] = "the object could not be created (unknown template?)";
+            return false;
+        }
+        setName(made, name);
+        setObjVar(made, gm_prop.VAR + ".player", getPlayerName(self));
+        setObjVar(made, gm_prop.VAR + ".text", text);
+        setObjVar(made, gm_prop.VAR + ".minutes", gm_bridge_lib.num(p, "minutes", 60, 1, 720));
+        if (!chronicle.isEmpty())
+        {
+            setObjVar(made, gm_prop.VAR + ".chronicle", chronicle);
+            setObjVar(made, gm_prop.VAR + ".task", gm_bridge_lib.num(p, "task", 1, 1, pgc_quests.PGC_QUEST_MAX_NUM_TASKS));
+        }
+        attachScript(made, "gm.gm_prop");
+        objects.add(gm_bridge_lib.oidString(made));
+        detail[0] = "placed \"" + name + "\" at " + (int)at.x + " " + (int)at.z + " on " + at.area + " for " + getPlayerName(self)
+                + (chronicle.isEmpty() ? "" : "; using it completes task " + getIntObjVar(made, gm_prop.VAR + ".task") + " of chronicle " + chronicle);
+        return true;
     }
 
     /** Spawn actors for a scene near the player: NPCs with gm.gm_actor attached that remove themselves after a time. */

@@ -37,6 +37,7 @@ public class gm_bridge extends script.base_script
     public String tell(String q) throws InterruptedException { return handle("tell", q); }
     public String eval(String q) throws InterruptedException { return handle("eval", q); }
     public String scene(String q) throws InterruptedException { return handle("scene", q); }
+    public String prop(String q) throws InterruptedException { return handle("prop", q); }
     public String actor(String q) throws InterruptedException { return handle("actor", q); }
     public String narrate(String q) throws InterruptedException { return handle("narrate", q); }
     public String chronicle(String q) throws InterruptedException { return handle("chronicle", q); }
