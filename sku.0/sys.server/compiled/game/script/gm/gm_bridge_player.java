@@ -52,6 +52,33 @@ public class gm_bridge_player extends script.base_script
         return SCRIPT_CONTINUE;
     }
 
+    /** The resource type of the player's survey in progress, set by item.survey_tool.survey_tool_script. */
+    public static final String SURVEY_VAR = "gm_survey";
+
+    /** A player's own survey: its richest point as a "survey" event. base_player's waypoint still follows. */
+    public int OnSurveyDataReceived(obj_id self, float[] xVals, float[] zVals, float[] efficiencies) throws InterruptedException
+    {
+        String type = utils.getStringScriptVar(self, SURVEY_VAR);
+        utils.removeScriptVar(self, SURVEY_VAR);
+        if (efficiencies == null || efficiencies.length == 0)
+        {
+            return SCRIPT_CONTINUE;
+        }
+        int best = 0;
+        for (int i = 1; i < efficiencies.length; ++i)
+        {
+            if (efficiencies[i] > efficiencies[best])
+            {
+                best = i;
+            }
+        }
+        gm_bridge_lib.writeEvent("survey", ",\"player\":" + gm_bridge_lib.json(getPlayerName(self)) + ",\"oid\":" + gm_bridge_lib.json(gm_bridge_lib.oidString(self))
+                + ",\"scene\":" + gm_bridge_lib.json(getCurrentSceneName()) + ",\"resource\":" + gm_bridge_lib.json(type == null ? "" : type)
+                + ",\"x\":" + Math.round(xVals[best]) + ",\"z\":" + Math.round(zVals[best])
+                + ",\"density\":" + String.format(java.util.Locale.ROOT, "%.3f", efficiencies[best]) + ",\"points\":" + efficiencies.length);
+        return SCRIPT_CONTINUE;
+    }
+
     public int gmBridgeDo(obj_id self, dictionary p) throws InterruptedException
     {
         String id = p.getString("id");
@@ -389,36 +416,37 @@ public class gm_bridge_player extends script.base_script
         String[] skills = getSkillListingForPlayer(self);
         int[] active = questGetAllActiveQuestIds(self);
         int[] completed = questGetAllCompletedQuestIds(self);
+        int adminLevel = adminLevel(self);
         detail[0] = "level=" + getLevel(self) + " profession=" + getSkillTemplate(self) + " faction=" + factions.getFaction(self)
                 + " scene=" + getCurrentSceneName() + " x=" + (int)here.x + " y=" + (int)here.y + " z=" + (int)here.z + " indoors=" + isIdValid(here.cell)
                 + " cash=" + getCashBalance(self) + " bank=" + getBankBalance(self)
                 + " skills=" + (skills == null ? 0 : skills.length)
                 + " quests_active=" + (active == null ? 0 : active.length) + " quests_completed=" + (completed == null ? 0 : completed.length)
-                + " god=" + isGod(self) + " admin=" + inAdminTable(self);
+                + " god=" + isGod(self) + " admin=" + (adminLevel >= 0) + (adminLevel >= 0 ? " adminLevel=" + adminLevel : "");
         return true;
     }
 
     /**
-     * Whether the account is listed in the server's admin table. Not base_class.isInAdminTable: that
-     * answers true for everyone while adminGodToAll is on.
+     * The AdminLevel of the account's row in the server's admin table, or -1 when it has none. Not
+     * base_class.isInAdminTable: that answers true for everyone while adminGodToAll is on.
      */
-    private static boolean inAdminTable(obj_id self) throws InterruptedException
+    private static int adminLevel(obj_id self) throws InterruptedException
     {
         String table = getConfigSetting("ConnectionServer", "adminAccountDataTable");
         String account = getPlayerAccountUsername(self);
         if (table == null || !table.startsWith("datatables/") || account == null || account.isEmpty())
         {
-            return false;
+            return -1;
         }
         String[] admins = dataTableGetStringColumn(table, "AdminAccounts");
-        for (String admin : admins == null ? new String[0] : admins)
+        for (int row = 0; admins != null && row < admins.length; ++row)
         {
-            if (account.equalsIgnoreCase(admin))
+            if (account.equalsIgnoreCase(admins[row]))
             {
-                return true;
+                return dataTableGetInt(table, row, "AdminLevel");
             }
         }
-        return false;
+        return -1;
     }
 
     /** Ground quests, as the QA quest tool does them: list, status, grant, complete (an active quest), clear. */
