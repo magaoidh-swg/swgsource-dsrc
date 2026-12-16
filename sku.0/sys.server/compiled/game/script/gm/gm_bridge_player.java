@@ -1428,6 +1428,7 @@ public class gm_bridge_player extends script.base_script
                 }
                 int phase = getIntObjVar(holocron, pgc_quests.PCG_QUEST_CUR_QUEST_PHASE_OBJVAR);
                 pgc_quests.setTaskComplete(holocron, pgc_quests.getPhaseObjVarString(phase), pgc_quests.getTaskObjVarString(0));
+                messageTo(holocron, "gmChronicleLook", null, 1, false); // no game message comes with this: tell the watcher
                 detail[0] = "task " + (phase + 1) + " of " + getIntObjVar(holocron, pgc_quests.PCG_QUEST_NUM_TASKS_OBJVAR) + " completed: " + name
                         + (hasObjVar(holocron, pgc_quests.PCG_QUEST_COMPLETE_OBJVAR) ? " (the chronicle is now complete)" : "");
                 return true;
@@ -1436,6 +1437,17 @@ public class gm_bridge_player extends script.base_script
                 detail[0] = "action: draft, task, start, status, advance or abandon";
                 return false;
         }
+    }
+
+    /** Put the watcher on a chronicle before it is activated, so its "chronicle" events start with activated. */
+    private static boolean watchChronicle(obj_id holocron, obj_id player) throws InterruptedException
+    {
+        setObjVar(holocron, "gm_chronicle.player", getPlayerName(player));
+        if (!hasScript(holocron, "gm.gm_chronicle"))
+        {
+            attachScript(holocron, "gm.gm_chronicle");
+        }
+        return true;
     }
 
     /** Chronicle holocrons lying in the player's inventory (not yet activated). */
@@ -1510,7 +1522,7 @@ public class gm_bridge_player extends script.base_script
             {
                 detail = "the game did not create the chronicle (inventory full, or a task it could not build)";
             }
-            else if (!pgc_quests.activateQuestHolocron(made, self))
+            else if (!watchChronicle(made, self) || !pgc_quests.activateQuestHolocron(made, self))
             {
                 destroyObject(made);
                 detail = "the chronicle could not be activated (no datapad?); it was removed";
