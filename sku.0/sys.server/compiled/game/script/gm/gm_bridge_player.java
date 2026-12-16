@@ -79,6 +79,109 @@ public class gm_bridge_player extends script.base_script
         return SCRIPT_CONTINUE;
     }
 
+    /** At most this many bytes of chat lines in a "report" event, so that the line stays under 4 KB. */
+    public static final int REPORT_CHAT_MAX = 2600;
+
+    /**
+     * The game's own /report, once it is accepted (ReportManager::handleMessage: the reported player
+     * said something in the reporter's chat log), as a "report" event: who reported whom, the reason
+     * (text after a "|" in "/report Name|reason", which the client sends with its voice chat details,
+     * never written) and the chat lines the game attached, oldest first, the reported player's kept
+     * first when they do not all fit. The report's header, with account names, is not written. What
+     * the game does with a report is unchanged: nothing else handles this trigger.
+     */
+    public int OnPlayerReportedChat(obj_id self, obj_id reported, String report) throws InterruptedException
+    {
+        String name = isIdValid(reported) ? getPlayerName(reported) : null;
+        String reason = "";
+        List<String> lines = new ArrayList<>();
+        String[] parts = (report == null ? "" : report).split("\n");
+        for (int i = 0; i < parts.length; ++i)
+        {
+            String line = parts[i];
+            if (line.startsWith("Client sent data:"))
+            {
+                // what the client sent after the name: the reason first, when there is one, then its voice chat details
+                String sent = i + 1 < parts.length ? parts[i + 1] : "";
+                sent = sent.indexOf('|') < 0 ? sent : sent.substring(0, sent.indexOf('|'));
+                reason = sent.startsWith("Vivox") ? "" : sent.trim();
+                reason = reason.length() > 300 ? reason.substring(0, 300) : reason;
+                break;
+            }
+            if (line.matches("\\[ *[0-9]+\\] .*"))
+            {
+                line = line.substring(line.indexOf("] ") + 2);
+                lines.add(line.length() > 300 ? line.substring(0, 300) : line);
+            }
+            else if (line.startsWith("Harassing: ") && line.indexOf(" (") > 11 && name == null)
+            {
+                name = line.substring(11, line.indexOf(" ("));
+                name = name.substring(name.lastIndexOf('.') + 1);
+            }
+            else if (!lines.isEmpty() && !line.isEmpty())
+            {
+                lines.set(lines.size() - 1, lines.get(lines.size() - 1) + "\n" + line);
+            }
+        }
+        name = name == null ? "" : name;
+        String who = name.toLowerCase().split(" ")[0];
+        // what fits: the reported player's lines, then the others, newest first
+        boolean[] keep = new boolean[lines.size()];
+        int room = REPORT_CHAT_MAX;
+        int kept = 0;
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            for (int i = lines.size() - 1; i >= 0; --i)
+            {
+                if (keep[i] || (pass == 0) != saidBy(lines.get(i), who))
+                {
+                    continue;
+                }
+                int size = gm_bridge_lib.json(lines.get(i)).getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 1;
+                if (size <= room)
+                {
+                    keep[i] = true;
+                    room -= size;
+                    kept++;
+                }
+            }
+        }
+        StringBuilder sb = new StringBuilder(",\"player\":").append(gm_bridge_lib.json(getPlayerName(self)))
+                .append(",\"oid\":").append(gm_bridge_lib.json(gm_bridge_lib.oidString(self)))
+                .append(",\"scene\":").append(gm_bridge_lib.json(getCurrentSceneName()))
+                .append(",\"reported\":").append(gm_bridge_lib.json(name))
+                .append(",\"reported_oid\":").append(gm_bridge_lib.json(isIdValid(reported) ? gm_bridge_lib.oidString(reported) : "0"))
+                .append(",\"reason\":").append(gm_bridge_lib.json(reason))
+                .append(",\"lines\":[");
+        boolean first = true;
+        for (int i = 0; i < lines.size(); ++i)
+        {
+            if (keep[i])
+            {
+                sb.append(first ? "" : ",").append(gm_bridge_lib.json(lines.get(i)));
+                first = false;
+            }
+        }
+        sb.append("],\"lines_total\":").append(lines.size()).append(",\"lines_left_out\":").append(lines.size() - kept);
+        gm_bridge_lib.writeEvent("report", sb.toString());
+        return SCRIPT_CONTINUE;
+    }
+
+    /** Whether a chat line of a report ("<time> [<channel>] <from>[ -> <to>]: <text>") was said by that first name. */
+    private static boolean saidBy(String line, String who)
+    {
+        int at = line.indexOf("] ");
+        if (who.isEmpty() || at < 0)
+        {
+            return false;
+        }
+        String from = line.substring(at + 2);
+        int end = from.indexOf(": ");
+        int arrow = from.indexOf(" -> ");
+        from = from.substring(0, arrow >= 0 && (end < 0 || arrow < end) ? arrow : Math.max(0, end)).toLowerCase();
+        return from.equals(who) || from.endsWith("." + who);
+    }
+
     public int gmBridgeDo(obj_id self, dictionary p) throws InterruptedException
     {
         String id = p.getString("id");
