@@ -20,5 +20,5 @@
 
 sharedTemplate = "object/tangible/terminal/shared_terminal_newsnet.iff"
 
-scripts = +["systems.gcw.newsnet_terminal", "systems.gcw.gcw_data_updater"]
+scripts = +["systems.gcw.newsnet_terminal", "systems.gcw.gcw_data_updater", "gm.gm_news"]
 moveFlags = [ MF_gm ]
