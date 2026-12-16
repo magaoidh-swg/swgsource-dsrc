@@ -77,14 +77,7 @@ public class gm_prop extends script.base_script
             {
                 continue;
             }
-            int phase = getIntObjVar(h, pgc_quests.PCG_QUEST_CUR_QUEST_PHASE_OBJVAR);
-            if (phase + 1 != task)
-            {
-                return false;
-            }
-            pgc_quests.setTaskComplete(h, pgc_quests.getPhaseObjVarString(phase), pgc_quests.getTaskObjVarString(0));
-            messageTo(h, "gmChronicleLook", null, 1, false);
-            return true;
+            return gm_bridge_lib.completeChronicleTask(h, task) == task;
         }
         return false;
     }

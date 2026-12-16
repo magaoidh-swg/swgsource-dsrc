@@ -54,15 +54,33 @@ public class gm_chronicle extends script.base_script
         }
         boolean complete = hasObjVar(self, pgc_quests.PCG_QUEST_COMPLETE_OBJVAR);
         boolean running = inDevice(self);
+        // one bit per task already reported; tasks of one phase can finish in any order
         int told = getIntObjVar(self, VAR + ".told");
         int total = getIntObjVar(self, pgc_quests.PCG_QUEST_NUM_TASKS_OBJVAR);
-        // the bridge writes one task to a phase, so the phase number is the number of tasks done
-        int done = complete ? total : (running ? getIntObjVar(self, pgc_quests.PCG_QUEST_CUR_QUEST_PHASE_OBJVAR) : told);
-        for (int n = told + 1; n <= done; ++n)
+        int done = told;
+        if (complete)
         {
-            event(self, "task", n);
+            done = (1 << total) - 1;
         }
-        if (done > told)
+        else if (running)
+        {
+            for (int n = 1; n <= total; ++n)
+            {
+                int[] place = gm_bridge_lib.chronicleTaskPlace(self, n);
+                if (place != null && hasObjVar(self, pgc_quests.getPgcBaseObjVar(pgc_quests.getPhaseObjVarString(place[0]), pgc_quests.getTaskObjVarString(place[1])) + ".task_complete"))
+                {
+                    done |= 1 << (n - 1);
+                }
+            }
+        }
+        for (int n = 1; n <= total; ++n)
+        {
+            if ((done & (1 << (n - 1))) != 0 && (told & (1 << (n - 1))) == 0)
+            {
+                event(self, "task", n);
+            }
+        }
+        if (done != told)
         {
             setObjVar(self, VAR + ".told", done);
         }
@@ -78,6 +96,26 @@ public class gm_chronicle extends script.base_script
         setObjVar(self, VAR + ".active", true);
         setObjVar(self, VAR + ".told", 0);
         event(self, "activated", 0);
+        messageTo(self, "gmChronicleShowOpen", null, 2, false);
+        return SCRIPT_CONTINUE;
+    }
+
+    /** The game marks only a quest's first task as active in the journal. Mark every task of the first phase. */
+    public int gmChronicleShowOpen(obj_id self, dictionary params) throws InterruptedException
+    {
+        String phase = pgc_quests.getPhaseObjVarString(0);
+        for (int s = 1; s < pgc_quests.PGC_QUEST_MAX_NUM_TASKS_PER_PHASE; ++s)
+        {
+            String base = pgc_quests.getPgcBaseObjVar(phase, pgc_quests.getTaskObjVarString(s));
+            if (!hasObjVar(self, base))
+            {
+                break;
+            }
+            if (!hasObjVar(self, base + ".task_complete"))
+            {
+                setPlayerQuestTaskStatus(self, getIntObjVar(self, base + ".task_index"), pgc_quests.PQ_TASK_ACTIVE);
+            }
+        }
         return SCRIPT_CONTINUE;
     }
 

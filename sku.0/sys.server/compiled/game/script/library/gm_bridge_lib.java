@@ -84,6 +84,67 @@ public class gm_bridge_lib extends script.base_script
     }
 
     /** Append {"ts","type"<fields>} as one line to the events file. Never throws. */
+    /**
+     * Where a chronicle task is kept on its holocron, as { phase, slot }, found by the task's number
+     * (counting from 1, in the order the tasks were written). Null when there is no such task.
+     */
+    public static int[] chronicleTaskPlace(obj_id holocron, int task) throws InterruptedException
+    {
+        for (int p = 0; p < pgc_quests.PGC_QUEST_MAX_NUM_TASKS; ++p)
+        {
+            String phase = pgc_quests.getPhaseObjVarString(p);
+            if (!hasObjVar(holocron, phase))
+            {
+                break;
+            }
+            for (int s = 0; s < pgc_quests.PGC_QUEST_MAX_NUM_TASKS_PER_PHASE; ++s)
+            {
+                String base = pgc_quests.getPgcBaseObjVar(phase, pgc_quests.getTaskObjVarString(s));
+                if (!hasObjVar(holocron, base))
+                {
+                    break;
+                }
+                if (getIntObjVar(holocron, base + ".task_index") == task - 1)
+                {
+                    return new int[] { p, s };
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Complete one task of a running chronicle, when it is open: in the phase the player is on, and
+     * not done yet. task 0 means the first open task. Returns the number of the task completed, or 0.
+     */
+    public static int completeChronicleTask(obj_id holocron, int task) throws InterruptedException
+    {
+        if (hasObjVar(holocron, pgc_quests.PCG_QUEST_COMPLETE_OBJVAR))
+        {
+            return 0;
+        }
+        int p = getIntObjVar(holocron, pgc_quests.PCG_QUEST_CUR_QUEST_PHASE_OBJVAR);
+        String phase = pgc_quests.getPhaseObjVarString(p);
+        for (int s = 0; s < pgc_quests.PGC_QUEST_MAX_NUM_TASKS_PER_PHASE; ++s)
+        {
+            String slot = pgc_quests.getTaskObjVarString(s);
+            String base = pgc_quests.getPgcBaseObjVar(phase, slot);
+            if (!hasObjVar(holocron, base))
+            {
+                break;
+            }
+            int number = getIntObjVar(holocron, base + ".task_index") + 1;
+            if (hasObjVar(holocron, base + ".task_complete") || (task > 0 && number != task))
+            {
+                continue;
+            }
+            pgc_quests.setTaskComplete(holocron, phase, slot);
+            messageTo(holocron, "gmChronicleLook", null, 1, false); // no game message comes with this: tell the watcher
+            return number;
+        }
+        return 0;
+    }
+
     public static void writeEvent(String type, String fields)
     {
         String line = "{\"ts\":" + json(Instant.now().truncatedTo(ChronoUnit.SECONDS).toString()) + ",\"type\":" + json(type) + fields + "}\n";

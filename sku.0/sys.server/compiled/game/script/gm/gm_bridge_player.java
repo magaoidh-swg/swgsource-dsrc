@@ -1664,6 +1664,15 @@ public class gm_bridge_player extends script.base_script
                     }
                     utils.setScriptVar(self, CHRONICLE + ".c" + n, target);
                 }
+                if (gm_bridge_lib.num(p, "with", 0, 0, 1) == 1)
+                {
+                    if (n == 0)
+                    {
+                        detail[0] = "with: the first task has no task before it to be open with";
+                        return false;
+                    }
+                    utils.setScriptVar(self, CHRONICLE + ".p" + n, 1);
+                }
                 utils.setScriptVar(self, CHRONICLE + ".t" + n, spec);
                 utils.setScriptVar(self, CHRONICLE + ".n", n + 1);
                 detail[0] = "task " + (n + 1) + " added: " + type.substring("saga_relic_".length()) + " " + relic;
@@ -1714,7 +1723,7 @@ public class gm_bridge_player extends script.base_script
                 {
                     sb.append("\n").append(gm_bridge_lib.oidString(h)).append(" \"").append(pgc_quests.getQuestName(h)).append("\" by ")
                             .append(getStringObjVar(h, pgc_quests.PCG_QUEST_CREATOR_NAME_OBJVAR))
-                            .append(hasObjVar(h, pgc_quests.PCG_QUEST_COMPLETE_OBJVAR) ? " complete" : " task " + (getIntObjVar(h, pgc_quests.PCG_QUEST_CUR_QUEST_PHASE_OBJVAR) + 1))
+                            .append(hasObjVar(h, pgc_quests.PCG_QUEST_COMPLETE_OBJVAR) ? " complete" : " task " + openTasks(h))
                             .append(" of ").append(getIntObjVar(h, pgc_quests.PCG_QUEST_NUM_TASKS_OBJVAR));
                     objects.add(gm_bridge_lib.oidString(h));
                 }
@@ -1743,10 +1752,14 @@ public class gm_bridge_player extends script.base_script
                     detail[0] = "already complete: " + name;
                     return false;
                 }
-                int phase = getIntObjVar(holocron, pgc_quests.PCG_QUEST_CUR_QUEST_PHASE_OBJVAR);
-                pgc_quests.setTaskComplete(holocron, pgc_quests.getPhaseObjVarString(phase), pgc_quests.getTaskObjVarString(0));
-                messageTo(holocron, "gmChronicleLook", null, 1, false); // no game message comes with this: tell the watcher
-                detail[0] = "task " + (phase + 1) + " of " + getIntObjVar(holocron, pgc_quests.PCG_QUEST_NUM_TASKS_OBJVAR) + " completed: " + name
+                int wanted = gm_bridge_lib.num(p, "task", 0, 0, pgc_quests.PGC_QUEST_MAX_NUM_TASKS);
+                int completed = gm_bridge_lib.completeChronicleTask(holocron, wanted);
+                if (completed == 0)
+                {
+                    detail[0] = "task " + wanted + " is not open now (done already, or its turn has not come): " + name;
+                    return false;
+                }
+                detail[0] = "task " + completed + " of " + getIntObjVar(holocron, pgc_quests.PCG_QUEST_NUM_TASKS_OBJVAR) + " completed: " + name
                         + (hasObjVar(holocron, pgc_quests.PCG_QUEST_COMPLETE_OBJVAR) ? " (the chronicle is now complete)" : "");
                 return true;
             }
@@ -1754,6 +1767,53 @@ public class gm_bridge_player extends script.base_script
                 detail[0] = "action: draft, task, start, status, advance or abandon";
                 return false;
         }
+    }
+
+    /** The numbers of the tasks open now, as "2" or "2+3": the tasks of the current phase that are not done. */
+    private static String openTasks(obj_id holocron) throws InterruptedException
+    {
+        String phase = pgc_quests.getPhaseObjVarString(getIntObjVar(holocron, pgc_quests.PCG_QUEST_CUR_QUEST_PHASE_OBJVAR));
+        StringBuilder open = new StringBuilder();
+        for (int s = 0; s < pgc_quests.PGC_QUEST_MAX_NUM_TASKS_PER_PHASE; ++s)
+        {
+            String base = pgc_quests.getPgcBaseObjVar(phase, pgc_quests.getTaskObjVarString(s));
+            if (!hasObjVar(holocron, base))
+            {
+                break;
+            }
+            if (!hasObjVar(holocron, base + ".task_complete"))
+            {
+                open.append(open.length() > 0 ? "+" : "").append(getIntObjVar(holocron, base + ".task_index") + 1);
+            }
+        }
+        return open.length() > 0 ? open.toString() : "?";
+    }
+
+    /** Move everything stored under one name on an object to another name. */
+    private static void moveObjVars(obj_id o, String from, String to) throws InterruptedException
+    {
+        obj_var_list list = getObjVarList(o, from);
+        if (list == null)
+        {
+            return;
+        }
+        for (int i = 0; i < list.getNumItems(); ++i)
+        {
+            obj_var ov = list.getObjVar(i);
+            if (ov == null)
+            {
+                continue;
+            }
+            if (ov instanceof obj_var_list)
+            {
+                moveObjVars(o, from + "." + ov.getName(), to + "." + ov.getName());
+            }
+            else
+            {
+                utils.copyObjVar(o, to + ".", ov);
+            }
+        }
+        removeObjVar(o, from);
     }
 
     /** Put the watcher on a chronicle before it is activated, so its "chronicle" events start with activated. */
@@ -1819,9 +1879,39 @@ public class gm_bridge_player extends script.base_script
                 }
             }
             int tasks = utils.hasScriptVar(self, CHRONICLE + ".made") ? utils.getIntScriptVar(self, CHRONICLE + ".made") : 0;
+            // The game writes each task into a phase of its own. A task marked "with" moves into the
+            // phase of the task before it (up to the game's four to a phase), so both are open together.
+            int[] phaseOf = new int[tasks];
+            int[] slotOf = new int[tasks];
+            int phase = -1;
+            int slot = 0;
             for (int i = 0; isIdValid(made) && i < tasks; ++i)
             {
-                String base = pgc_quests.getPgcBaseObjVar(pgc_quests.getPhaseObjVarString(i), pgc_quests.getTaskObjVarString(0));
+                if (i > 0 && utils.hasScriptVar(self, CHRONICLE + ".p" + i) && slot + 1 < pgc_quests.PGC_QUEST_MAX_NUM_TASKS_PER_PHASE)
+                {
+                    ++slot;
+                }
+                else
+                {
+                    ++phase;
+                    slot = 0;
+                }
+                phaseOf[i] = phase;
+                slotOf[i] = slot;
+                String from = pgc_quests.getPgcBaseObjVar(pgc_quests.getPhaseObjVarString(i), pgc_quests.getTaskObjVarString(0));
+                String to = pgc_quests.getPgcBaseObjVar(pgc_quests.getPhaseObjVarString(phase), pgc_quests.getTaskObjVarString(slot));
+                if (!from.equals(to))
+                {
+                    moveObjVars(made, from, to);
+                }
+            }
+            for (int i = phase + 1; isIdValid(made) && i < tasks; ++i)
+            {
+                removeObjVar(made, pgc_quests.getPhaseObjVarString(i)); // the phases the moved tasks left empty
+            }
+            for (int i = 0; isIdValid(made) && i < tasks; ++i)
+            {
+                String base = pgc_quests.getPgcBaseObjVar(pgc_quests.getPhaseObjVarString(phaseOf[i]), pgc_quests.getTaskObjVarString(slotOf[i]));
                 if (utils.hasScriptVar(self, CHRONICLE + ".w" + i))
                 {
                     String[] w = utils.getStringScriptVar(self, CHRONICLE + ".w" + i).split(":", 4);
