@@ -53,11 +53,12 @@ public class gm_bridge extends script.base_script
     public String resource(String q) throws InterruptedException { return handle("resource", q); }
     public String place(String q) throws InterruptedException { return handle("place", q); }
     public String weather(String q) throws InterruptedException { return handle("weather", q); }
+    public String holiday(String q) throws InterruptedException { return handle("holiday", q); }
 
     /** The protocol this bridge speaks (swg-gamemaster docs/design/gm-bridge-protocol.md). */
     public static final int PROTOCOL = 2;
     /** The version of the bridge's scripts. Raised with every change to the bridge. */
-    public static final int VERSION = 3;
+    public static final int VERSION = 4;
 
     // Console context has no self: never call base_class helpers that use getSelf() (messageTo, LOG).
     private static String handle(String method, String strParam) throws InterruptedException
@@ -98,6 +99,8 @@ public class gm_bridge extends script.base_script
                     return doPlace(id, q);
                 case "weather":
                     return doWeather(id, q);
+                case "holiday":
+                    return doHoliday(id, q);
                 case "tell":
                     return doTell(id, q);
                 case "actor":
@@ -650,6 +653,61 @@ public class gm_bridge extends script.base_script
         }
         utils.setScriptVar(planet, WEATHER_VAR, index);
         return ok(id, "set scene=" + scene + " weather=" + WEATHERS[index] + " was=" + was + " by=" + by);
+    }
+
+    /** The holidays script.event.holiday_controller knows; each is its universe-wide event and its [GameServer] key. */
+    private static final String[] HOLIDAYS = {"halloween", "lifeday", "loveday", "empireday_ceremony"};
+
+    /** A holiday's key is on as holiday_controller reads it: "true" or "1". */
+    private static boolean holidayKeyOn(String name)
+    {
+        String value = getConfigSetting("GameServer", name);
+        return value != null && (value.equals("true") || value.equals("1"));
+    }
+
+    /**
+     * A shipped holiday, switched the way holiday_controller does it: the universe-wide event,
+     * kept on Tatooine's planet object (every game server holds a copy). action list, start or
+     * stop; name for the last two. start is refused when the game was not started with the
+     * holiday's key, as the controller refuses it. Every answer ends with "running=<events>
+     * keys=<name>:<0|1>,...", running being read after the call.
+     */
+    private static String doHoliday(String id, dictionary q) throws InterruptedException
+    {
+        String action = gm_bridge_lib.str(q, "action");
+        if (!action.equals("list") && !action.equals("start") && !action.equals("stop"))
+        {
+            return err(id, "action: list, start or stop");
+        }
+        String name = gm_bridge_lib.str(q, "name");
+        String done = "";
+        if (!action.equals("list"))
+        {
+            if (!java.util.Arrays.asList(HOLIDAYS).contains(name))
+            {
+                return err(id, "name: halloween, lifeday, loveday or empireday_ceremony");
+            }
+            if (action.equals("start"))
+            {
+                if (!holidayKeyOn(name))
+                {
+                    return err(id, "this game was not started with [GameServer] " + name + "=true");
+                }
+                startUniverseWideEvent(name);
+                done = "started=" + name + " ";
+            }
+            else
+            {
+                stopUniverseWideEvent(name);
+                done = "stopped=" + name + " ";
+            }
+        }
+        List<String> keys = new ArrayList<>();
+        for (String h : HOLIDAYS)
+        {
+            keys.add(h + ":" + (holidayKeyOn(h) ? "1" : "0"));
+        }
+        return ok(id, done + "running=" + getCurrentUniverseWideEvents() + " keys=" + String.join(",", keys));
     }
 
     /**
