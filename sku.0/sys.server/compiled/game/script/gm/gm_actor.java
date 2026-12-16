@@ -5,7 +5,7 @@ import script.library.*;
 
 /**
  * GM bridge actor: an NPC spawned by the "scene" verb. It reports what it senses as "scene" events
- * and carries out the "actor" verb's actions, sent as "gmActorDo". Contract: swg-mcp
+ * and carries out the "actor" verb's actions, sent as "gmActorDo". Contract: swg-gamemaster
  * docs/design/gm-bridge-protocol.md.
  */
 public class gm_actor extends script.base_script
