@@ -45,6 +45,17 @@ public class gm_bridge extends script.base_script
     public String narrate(String q) throws InterruptedException { return handle("narrate", q); }
     public String chronicle(String q) throws InterruptedException { return handle("chronicle", q); }
     public String situation(String q) throws InterruptedException { return handle("situation", q); }
+    public String hello(String q) throws InterruptedException { return handle("hello", q); }
+    public String ask(String q) throws InterruptedException { return handle("ask", q); }
+    public String map(String q) throws InterruptedException { return handle("map", q); }
+    public String waypoint(String q) throws InterruptedException { return handle("waypoint", q); }
+    public String motd(String q) throws InterruptedException { return handle("motd", q); }
+    public String resource(String q) throws InterruptedException { return handle("resource", q); }
+
+    /** The protocol this bridge speaks (swg-gamemaster docs/design/gm-bridge-protocol.md). */
+    public static final int PROTOCOL = 2;
+    /** The version of the bridge's scripts. Raised with every change to the bridge. */
+    public static final int VERSION = 1;
 
     // Console context has no self: never call base_class helpers that use getSelf() (messageTo, LOG).
     private static String handle(String method, String strParam) throws InterruptedException
@@ -73,6 +84,14 @@ public class gm_bridge extends script.base_script
                     return doWake(id, q);
                 case "news":
                     return doNews(id, q);
+                case "hello":
+                    return doHello(id);
+                case "map":
+                    return doMap(id, q);
+                case "motd":
+                    return doMotd(id, q);
+                case "resource":
+                    return doResource(id, q);
                 case "tell":
                     return doTell(id, q);
                 case "actor":
@@ -92,7 +111,7 @@ public class gm_bridge extends script.base_script
                     }
                     return dispatch(id, q);
                 case "eval":
-                    if (!"true".equalsIgnoreCase(getConfigSetting("GameServer", "gmBridgeEval")))
+                    if (!evalOn())
                     {
                         return err(id, "eval is off ([GameServer] gmBridgeEval=true turns it on)");
                     }
@@ -158,6 +177,217 @@ public class gm_bridge extends script.base_script
             return err(id, "messageTo failed");
         }
         return ok(id, "accepted");
+    }
+
+    private static boolean evalOn()
+    {
+        return "true".equalsIgnoreCase(getConfigSetting("GameServer", "gmBridgeEval"));
+    }
+
+    /**
+     * What this bridge is: "protocol=<n> bridge=<n> verbs=<a,b,...> eval=<0/1> scene=<scene>". The
+     * verbs are the methods the console can call on this class, so the list cannot fall behind.
+     */
+    private static String doHello(String id)
+    {
+        List<String> verbs = new ArrayList<>();
+        for (java.lang.reflect.Method m : gm_bridge.class.getDeclaredMethods())
+        {
+            if (java.lang.reflect.Modifier.isPublic(m.getModifiers()) && m.getReturnType() == String.class
+                    && m.getParameterCount() == 1 && m.getParameterTypes()[0] == String.class)
+            {
+                verbs.add(m.getName());
+            }
+        }
+        java.util.Collections.sort(verbs);
+        return ok(id, "protocol=" + PROTOCOL + " bridge=" + VERSION + " verbs=" + String.join(",", verbs) + " eval=" + (evalOn() ? "1" : "0")
+                + " scene=" + getCurrentSceneName());
+    }
+
+    /** A row of the engine's table of map categories. The engine refuses an unknown one without a word. */
+    private static boolean isMapCategory(String name)
+    {
+        return name.matches("[a-z_]{1,48}") && dataTableSearchColumnForString(name, "name", "datatables/player/planet_map_cat.iff") >= 0;
+    }
+
+    /**
+     * A place on this planet's map, for every player. No player. It runs on the game server the
+     * request was sent to, which must be the one that runs the scene. The place hangs on an object
+     * the "world" verb placed here (an object, or the keeper of an npc change) and is where that
+     * object stands. The game does not save it (MLT_DYNAMIC): the caller adds it again after a
+     * restart. Removing the object with "world" takes its place off the map too.
+     *   add:    scene, oid, name (1 to 40 characters), category (a row of planet_map_cat), sub
+     *           (optional, another row); answers "added=<oid> category=<category> x=<x> z=<z>"
+     *   remove: scene, oid; answers "removed=<oid>"
+     *   check:  scene, oid; answers "on=0", or "on=1 category=<category> x=<x> z=<z> name=<name>"
+     */
+    private static String doMap(String id, dictionary q) throws InterruptedException
+    {
+        String action = gm_bridge_lib.str(q, "action");
+        if (!action.equals("add") && !action.equals("remove") && !action.equals("check"))
+        {
+            return err(id, "action: add, remove or check");
+        }
+        String scene = gm_bridge_lib.str(q, "scene");
+        if (!scene.equals(getCurrentSceneName()))
+        {
+            return err(id, "this game server runs " + getCurrentSceneName() + ", not " + scene);
+        }
+        String oid = gm_bridge_lib.str(q, "oid");
+        if (!oid.matches("[1-9][0-9]{0,18}"))
+        {
+            return err(id, "missing or bad oid");
+        }
+        obj_id o = getObjIdWithNull(Long.parseLong(oid));
+        // only what the world verb placed
+        if (!isIdValid(o) || !exists(o) || !hasObjVar(o, WORLD_VAR))
+        {
+            return err(id, "oid: not an object the world verb placed on this game server");
+        }
+        if (action.equals("check"))
+        {
+            map_location on = getPlanetaryMapLocation(o);
+            return ok(id, on == null ? "on=0" : "on=1 category=" + on.getCategory() + " x=" + on.getX() + " z=" + on.getY() + " name=" + oneLine(on.getLocationName(), 80));
+        }
+        if (action.equals("remove"))
+        {
+            removePlanetaryMapLocation(o);
+            return ok(id, "removed=" + oid);
+        }
+        String name = gm_bridge_lib.str(q, "name");
+        if (name.isEmpty() || name.length() > 40)
+        {
+            return err(id, "name: 1 to 40 characters");
+        }
+        String category = gm_bridge_lib.str(q, "category");
+        String sub = gm_bridge_lib.str(q, "sub");
+        if (!isMapCategory(category) || (!sub.isEmpty() && !isMapCategory(sub)))
+        {
+            return err(id, "category and sub: rows of planet_map_cat (poi, camp, city, cantina, ...)");
+        }
+        location at = getLocation(o);
+        if (!addPlanetaryMapLocation(o, name, (int)at.x, (int)at.z, category, sub, MLT_DYNAMIC, 0))
+        {
+            return err(id, "the game refused the place");
+        }
+        return ok(id, "added=" + oid + " category=" + category + " x=" + (int)at.x + " z=" + (int)at.z);
+    }
+
+    /** The objvar on the Tatooine planet object that holds the galaxy's login message (gm.cmd, cmdSetGalaxyMessage). */
+    public static final String MOTD_VAR = "galaxyMessage";
+
+    /**
+     * The message the game shows every player at login, and on /motd (player.base.base_player).
+     * No player; any game server. It is the game's own objvar on the Tatooine planet object, set
+     * as the game's /setLoginMessage command sets it, so the game saves it and it is still there
+     * after a restart, until it is cleared.
+     *   set:   text (1 to 500 characters); answers "set chars=<n>"
+     *   clear: the game shows its own welcome line again; answers "cleared"
+     *   get:   answers "set=0", or "set=1 text=<text>"
+     */
+    private static String doMotd(String id, dictionary q) throws InterruptedException
+    {
+        String action = gm_bridge_lib.str(q, "action");
+        obj_id planet = getPlanetByName("tatooine");
+        if (!isIdValid(planet))
+        {
+            return err(id, "this game server has no tatooine planet object");
+        }
+        if (action.equals("get"))
+        {
+            return ok(id, hasObjVar(planet, MOTD_VAR) ? "set=1 text=" + oneLine(getStringObjVar(planet, MOTD_VAR), 600) : "set=0");
+        }
+        if (action.equals("clear"))
+        {
+            removeObjVar(planet, MOTD_VAR);
+            return ok(id, "cleared");
+        }
+        if (!action.equals("set"))
+        {
+            return err(id, "action: set, clear or get");
+        }
+        String text = gm_bridge_lib.str(q, "text");
+        if (text.isEmpty() || text.length() > 500)
+        {
+            return err(id, "text: 1 to 500 characters");
+        }
+        setObjVar(planet, MOTD_VAR, text);
+        return ok(id, "set chars=" + text.length());
+    }
+
+    /** How many steps the search for the richest point takes from its centre to its edge, each way. */
+    public static final int RICHEST_STEPS = 32;
+
+    /**
+     * Read-only: how rich the ground is in one resource type. No player. It runs on the game server
+     * the request was sent to, which must be the one that runs the scene: the density map is the
+     * one of that server's planet.
+     *   density: scene, type (a resource type's name), x, z; answers
+     *            "type=<name> scene=<scene> x=<x> z=<z> density=<0.000 to 1.000>"
+     *   richest: scene, type, and optionally x, z (the centre, default 0 0) and range (320 to 8000 m
+     *            from the centre to the edge, default 8000: the whole map). No native gives the
+     *            richest point, so a grid is read: 65 by 65 points, range/32 apart (250 m for the
+     *            whole map), then 21 by 21 points a tenth of that apart (25 m) around the best one;
+     *            4,666 reads. Answers the same line with "step=<the finer spacing>".
+     */
+    private static String doResource(String id, dictionary q) throws InterruptedException
+    {
+        String action = gm_bridge_lib.str(q, "action");
+        if (!action.equals("density") && !action.equals("richest"))
+        {
+            return err(id, "action: density or richest");
+        }
+        String scene = gm_bridge_lib.str(q, "scene");
+        if (!scene.equals(getCurrentSceneName()))
+        {
+            return err(id, "this game server runs " + getCurrentSceneName() + ", not " + scene);
+        }
+        String type = gm_bridge_lib.str(q, "type");
+        if (!type.matches("[A-Za-z0-9_]{1,60}"))
+        {
+            return err(id, "type: a resource type's name");
+        }
+        obj_id res = getResourceTypeByName(type);
+        if (!isIdValid(res))
+        {
+            return err(id, "no such resource type");
+        }
+        if (action.equals("density") && (gm_bridge_lib.str(q, "x").isEmpty() || gm_bridge_lib.str(q, "z").isEmpty()))
+        {
+            return err(id, "x and z: where on the planet's ground");
+        }
+        float x = gm_bridge_lib.num(q, "x", 0, -8000, 8000);
+        float z = gm_bridge_lib.num(q, "z", 0, -8000, 8000);
+        float best = getResourceEfficiency(res, new location(x, 0.0f, z, scene));
+        String step = "";
+        if (action.equals("richest"))
+        {
+            float coarse = gm_bridge_lib.num(q, "range", 8000, 320, 8000) / (float)RICHEST_STEPS;
+            // the whole square first, then a tenth of the spacing around the best point of it
+            for (float[] pass : new float[][] { { coarse, RICHEST_STEPS }, { coarse / 10.0f, 10 } })
+            {
+                float cx = x;
+                float cz = z;
+                for (int i = -(int)pass[1]; i <= (int)pass[1]; ++i)
+                {
+                    for (int j = -(int)pass[1]; j <= (int)pass[1]; ++j)
+                    {
+                        float px = Math.max(-8000.0f, Math.min(8000.0f, cx + i * pass[0]));
+                        float pz = Math.max(-8000.0f, Math.min(8000.0f, cz + j * pass[0]));
+                        float d = getResourceEfficiency(res, new location(px, 0.0f, pz, scene));
+                        if (d > best)
+                        {
+                            best = d;
+                            x = px;
+                            z = pz;
+                        }
+                    }
+                }
+            }
+            step = " step=" + Math.round(coarse / 10.0f);
+        }
+        return ok(id, "type=" + type + " scene=" + scene + " x=" + Math.round(x) + " z=" + Math.round(z)
+                + " density=" + String.format(java.util.Locale.ROOT, "%.3f", best) + step);
     }
 
     /**
@@ -242,8 +472,8 @@ public class gm_bridge extends script.base_script
      *          "actors=<oid>,<oid>". The object of an npc change is its keeper (gm.gm_world), which
      *          is not seen in the game: it spawns the characters and puts back the defeated.
      *   check: oids; answers "alive=<oid>,..." for those that are still there
-     *   remove: oids; destroys those this verb placed (a keeper takes its characters with it);
-     *          answers "removed=<oid>,..."
+     *   remove: oids; destroys those this verb placed (a keeper takes its characters with it, and
+     *          a place the "map" verb hung on it leaves the map); answers "removed=<oid>,..."
      *   gcw:   side=imperial|rebel, points, and region (a war score category) or scene, x, z (the
      *          war region at that point); adds the points and answers "region=<name> imperial=<percent>".
      *          The game saves the score and lets it decay; guards, patrols and banners that read
@@ -285,6 +515,7 @@ public class gm_bridge extends script.base_script
                             }
                         }
                     }
+                    removePlanetaryMapLocation(o);
                     destroyObject(o);
                 }
                 out.append(out.length() == 0 ? "" : ",").append(gm_bridge_lib.oidString(o));

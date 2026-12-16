@@ -118,6 +118,12 @@ public class gm_bridge_player extends script.base_script
                 case "situation":
                     ok = doSituation(self, p, detail);
                     break;
+                case "ask":
+                    ok = doAsk(self, p, detail);
+                    break;
+                case "waypoint":
+                    ok = doWaypoint(self, p, detail, objects);
+                    break;
                 case "chronicle":
                     ok = doChronicle(self, p, detail, objects);
                     if (ok && detail[0] == null)
@@ -142,7 +148,7 @@ public class gm_bridge_player extends script.base_script
             ok = false;
             detail[0] = "exception: " + t;
         }
-        boolean hasObjects = verb.equals("grant") || verb.equals("spawn") || verb.equals("scene") || verb.equals("chronicle") || verb.equals("prop");
+        boolean hasObjects = verb.equals("grant") || verb.equals("spawn") || verb.equals("scene") || verb.equals("chronicle") || verb.equals("prop") || verb.equals("waypoint");
         gm_bridge_lib.writeResult(id, ok, getPlayerName(self), detail[0], hasObjects ? objects : null);
         return SCRIPT_CONTINUE;
     }
@@ -2011,6 +2017,236 @@ public class gm_bridge_player extends script.base_script
                 detail[0] = "how: message, box, comm or mail";
                 return false;
         }
+    }
+
+    /** Script variables on the player for each window "ask" has open: gm_ask.<page id>.id, .kind, .choices. */
+    public static final String ASK = "gm_ask";
+    private static final String[] WAYPOINT_COLORS = { "blue", "green", "orange", "yellow", "purple", "white" };
+
+    /**
+     * A window that asks the player something. The answer comes later, as an "answer" event
+     * written by gmBridgeAnswer: a window's answer goes to a script of the window's owner, and the
+     * owner is the player, who has this script.
+     *   kind=yesno: yes and no
+     *   kind=list:  choices, 2 to 8 of them, each 1 to 80 characters, separated by |
+     *   kind=text:  a line the player types (the game allows 127 characters)
+     * ask is the id the caller gives the question; title is up to 60 characters, text 1 to 1000.
+     */
+    private static boolean doAsk(obj_id self, dictionary p, String[] detail) throws InterruptedException
+    {
+        String ask = gm_bridge_lib.str(p, "ask");
+        if (!ask.matches("[A-Za-z0-9_-]{1,40}"))
+        {
+            detail[0] = "ask: the question's id ([A-Za-z0-9_-]{1,40})";
+            return false;
+        }
+        String title = gm_bridge_lib.str(p, "title");
+        if (title.length() > 60)
+        {
+            detail[0] = "title: up to 60 characters";
+            return false;
+        }
+        title = title.isEmpty() ? " " : title;
+        String text = gm_bridge_lib.str(p, "text");
+        if (text.isEmpty() || text.length() > 1000)
+        {
+            detail[0] = "text: 1 to 1000 characters";
+            return false;
+        }
+        text = pgc_quests.useFilteredQuestText(text);
+        String kind = gm_bridge_lib.str(p, "kind");
+        String[] choices = gm_bridge_lib.str(p, "choices").split("\\|");
+        int pid;
+        switch (kind)
+        {
+            case "yesno":
+                // The engine tells a script two things only: closed with OK, or closed with cancel,
+                // and a window that is closed without a button is a cancel. So "no" is the window's
+                // third button, which presses OK and leaves a mark, as the game's own three-button
+                // windows do (library.jedi_trials), and the cancel button is hidden.
+                pid = createSUIPage(sui.SUI_MSGBOX, self, self, "gmBridgeAnswer");
+                setSUIProperty(pid, sui.MSGBOX_TITLE, sui.PROP_TEXT, title);
+                setSUIProperty(pid, sui.MSGBOX_PROMPT, sui.PROP_TEXT, text);
+                sui.msgboxButtonSetup(pid, sui.YES_NO_CANCEL);
+                sui.msgboxHideBtnMiddle(pid);
+                setSUIProperty(pid, sui.MSGBOX_BTN_REVERT, "OnPress", "RevertWasPressed=1\r\nparent.btnOk.press=t");
+                subscribeToSUIProperty(pid, sui.MSGBOX_BTN_REVERT, "RevertWasPressed");
+                showSUIPage(pid);
+                break;
+            case "list":
+                if (choices.length < 2 || choices.length > 8)
+                {
+                    detail[0] = "choices: 2 to 8, separated by |";
+                    return false;
+                }
+                for (int i = 0; i < choices.length; ++i)
+                {
+                    choices[i] = choices[i].trim();
+                    if (choices[i].isEmpty() || choices[i].length() > 80)
+                    {
+                        detail[0] = "choices: each 1 to 80 characters";
+                        return false;
+                    }
+                    choices[i] = pgc_quests.useFilteredQuestText(choices[i]);
+                }
+                pid = sui.listbox(self, self, text, sui.OK_CANCEL, title, choices, "gmBridgeAnswer", true, false);
+                break;
+            case "text":
+                pid = sui.inputbox(self, self, text, sui.OK_CANCEL, title, sui.INPUT_NORMAL, null, "gmBridgeAnswer", null);
+                break;
+            default:
+                detail[0] = "kind: yesno, list or text";
+                return false;
+        }
+        if (pid < 0)
+        {
+            detail[0] = "the window could not be opened";
+            return false;
+        }
+        utils.setScriptVar(self, ASK + "." + pid + ".id", ask);
+        utils.setScriptVar(self, ASK + "." + pid + ".kind", kind);
+        if (kind.equals("list"))
+        {
+            utils.setScriptVar(self, ASK + "." + pid + ".choices", choices);
+        }
+        detail[0] = "asked " + ask + " (" + kind + "); the answer is an \"answer\" event";
+        return true;
+    }
+
+    /**
+     * The player answered or closed a window of "ask": one "answer" event with the question's id,
+     * and answer "yes", "no", "choice" (with index, from 0, and text), "text" (with text) or "closed".
+     */
+    public int gmBridgeAnswer(obj_id self, dictionary params) throws InterruptedException
+    {
+        String var = ASK + "." + params.getInt("pageId");
+        if (!utils.hasScriptVar(self, var + ".id"))
+        {
+            return SCRIPT_CONTINUE;
+        }
+        String kind = utils.getStringScriptVar(self, var + ".kind");
+        StringBuilder sb = new StringBuilder(",\"id\":").append(gm_bridge_lib.json(utils.getStringScriptVar(self, var + ".id")));
+        sb.append(",\"player\":").append(gm_bridge_lib.json(getPlayerName(self)));
+        sb.append(",\"oid\":").append(gm_bridge_lib.json(gm_bridge_lib.oidString(self)));
+        sb.append(",\"kind\":").append(gm_bridge_lib.json(kind));
+        String answer = "closed";
+        if (sui.getIntButtonPressed(params) == sui.BP_OK)
+        {
+            if (kind.equals("yesno"))
+            {
+                String no = params.getString(sui.MSGBOX_BTN_REVERT + ".RevertWasPressed");
+                answer = no != null && !no.isEmpty() ? "no" : "yes";
+            }
+            else if (kind.equals("list"))
+            {
+                String[] choices = utils.getStringArrayScriptVar(self, var + ".choices");
+                int row = sui.getListboxSelectedRow(params);
+                // OK with no row selected is no choice
+                if (row >= 0 && row < choices.length)
+                {
+                    answer = "choice";
+                    sb.append(",\"index\":").append(row).append(",\"text\":").append(gm_bridge_lib.json(choices[row]));
+                }
+            }
+            else
+            {
+                String typed = sui.getInputBoxText(params);
+                typed = typed == null ? "" : typed.trim();
+                answer = "text";
+                sb.append(",\"text\":").append(gm_bridge_lib.json(typed.length() > sui.MAX_INPUT_LENGTH ? typed.substring(0, sui.MAX_INPUT_LENGTH) : typed));
+            }
+        }
+        utils.removeScriptVarTree(self, var);
+        gm_bridge_lib.writeEvent("answer", sb.append(",\"answer\":").append(gm_bridge_lib.json(answer)).toString());
+        return SCRIPT_CONTINUE;
+    }
+
+    /**
+     * A waypoint in the player's datapad, with no quest. The game saves a datapad's waypoints with
+     * the character, so it stays until it is removed, by this verb or by the player.
+     *   add:    planet, x, z, name (1 to 60 characters), color (optional); the result's object
+     *           is the waypoint's id
+     *   remove: oid, which must be a waypoint in this player's datapad
+     *   list:   the datapad's waypoints: id, planet, x, z and name
+     */
+    private static boolean doWaypoint(obj_id self, dictionary p, String[] detail, List<String> objects) throws InterruptedException
+    {
+        String action = gm_bridge_lib.str(p, "action");
+        obj_id[] have = getWaypointsInDatapad(self);
+        have = have == null ? new obj_id[0] : have;
+        if (action.equals("list"))
+        {
+            StringBuilder sb = new StringBuilder("waypoints: " + have.length);
+            for (obj_id w : have)
+            {
+                location at = getWaypointLocation(w);
+                sb.append("\n").append(gm_bridge_lib.oidString(w)).append(' ').append(at.area).append(' ').append(Math.round(at.x)).append(' ').append(Math.round(at.z))
+                        .append(' ').append(getWaypointName(w));
+            }
+            detail[0] = sb.toString();
+            return true;
+        }
+        if (action.equals("remove"))
+        {
+            String oid = gm_bridge_lib.str(p, "oid");
+            for (obj_id w : have)
+            {
+                if (gm_bridge_lib.oidString(w).equals(oid))
+                {
+                    destroyWaypointInDatapad(w, self);
+                    objects.add(oid);
+                    detail[0] = "waypoint removed";
+                    return true;
+                }
+            }
+            detail[0] = "oid: not a waypoint in this player's datapad";
+            return false;
+        }
+        if (!action.equals("add"))
+        {
+            detail[0] = "action: add, remove or list";
+            return false;
+        }
+        String planet = gm_bridge_lib.str(p, "planet");
+        if (!java.util.Arrays.asList(CHRONICLE_PLANETS).contains(planet))
+        {
+            detail[0] = "planet: one of " + String.join(", ", CHRONICLE_PLANETS);
+            return false;
+        }
+        if (gm_bridge_lib.str(p, "x").isEmpty() || gm_bridge_lib.str(p, "z").isEmpty())
+        {
+            detail[0] = "x and z: where on the planet's ground";
+            return false;
+        }
+        String name = gm_bridge_lib.str(p, "name");
+        if (name.isEmpty() || name.length() > 60)
+        {
+            detail[0] = "name: 1 to 60 characters";
+            return false;
+        }
+        String color = gm_bridge_lib.str(p, "color");
+        if (!color.isEmpty() && !java.util.Arrays.asList(WAYPOINT_COLORS).contains(color))
+        {
+            detail[0] = "color: one of " + String.join(", ", WAYPOINT_COLORS);
+            return false;
+        }
+        int x = gm_bridge_lib.num(p, "x", 0, -8000, 8000);
+        int z = gm_bridge_lib.num(p, "z", 0, -8000, 8000);
+        obj_id w = createWaypointInDatapad(self, new location(x, 0.0f, z, planet));
+        if (!isIdValid(w))
+        {
+            detail[0] = "the waypoint could not be created";
+            return false;
+        }
+        setWaypointName(w, pgc_quests.useFilteredQuestText(name));
+        if (!color.isEmpty())
+        {
+            setWaypointColor(w, color);
+        }
+        setWaypointActive(w, true);
+        objects.add(gm_bridge_lib.oidString(w));
+        detail[0] = "waypoint " + gm_bridge_lib.oidString(w) + " at " + planet + " " + x + " " + z;
+        return true;
     }
 
     private boolean doQatool(obj_id self, dictionary p, String[] detail) throws InterruptedException
