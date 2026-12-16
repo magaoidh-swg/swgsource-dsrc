@@ -21,6 +21,7 @@ public class gm_bridge extends script.base_script
     public String ping(String q) throws InterruptedException { return handle("ping", q); }
     public String world(String q) throws InterruptedException { return handle("world", q); }
     public String wake(String q) throws InterruptedException { return handle("wake", q); }
+    public String news(String q) throws InterruptedException { return handle("news", q); }
     public String whois(String q) throws InterruptedException { return handle("whois", q); }
     public String inspect(String q) throws InterruptedException { return handle("inspect", q); }
     public String quest(String q) throws InterruptedException { return handle("quest", q); }
@@ -70,6 +71,8 @@ public class gm_bridge extends script.base_script
                     return doWorld(id, q);
                 case "wake":
                     return doWake(id, q);
+                case "news":
+                    return doNews(id, q);
                 case "tell":
                     return doTell(id, q);
                 case "actor":
@@ -182,6 +185,48 @@ public class gm_bridge extends script.base_script
         gm_bridge_lib.writeEvent("story", ",\"kind\":\"returned\",\"player\":" + gm_bridge_lib.json(player) + ",\"story\":" + gm_bridge_lib.json(story)
                 + ",\"title\":" + gm_bridge_lib.json(title));
         return ok(id, "written");
+    }
+
+    /**
+     * The edition the NewsNet terminals of this planet show (gm.gm_news). No player. It runs on the
+     * game server the request was sent to, which must be the one that runs the scene. Kept in script
+     * variables on the planet object: nothing is saved, so the caller sends it again after a restart.
+     *   set:   scene, title (up to 60 characters), text (1 to 1000 characters, line breaks allowed);
+     *          answers "set scene=<scene> chars=<n>"
+     *   clear: scene; the terminals show the game's own headline again; answers "cleared scene=<scene>"
+     */
+    private static String doNews(String id, dictionary q) throws InterruptedException
+    {
+        String action = gm_bridge_lib.str(q, "action");
+        String scene = gm_bridge_lib.str(q, "scene");
+        if (!scene.equals(getCurrentSceneName()))
+        {
+            return err(id, "this game server runs " + getCurrentSceneName() + ", not " + scene);
+        }
+        obj_id planet = getPlanetByName(scene);
+        if (action.equals("clear"))
+        {
+            utils.removeScriptVar(planet, gm_news.VAR_TEXT);
+            utils.removeScriptVar(planet, gm_news.VAR_TITLE);
+            return ok(id, "cleared scene=" + scene);
+        }
+        if (!action.equals("set"))
+        {
+            return err(id, "action: set or clear");
+        }
+        String text = gm_bridge_lib.str(q, "text");
+        if (text.isEmpty() || text.length() > 1000)
+        {
+            return err(id, "text: 1 to 1000 characters");
+        }
+        String title = gm_bridge_lib.str(q, "title");
+        if (title.length() > 60)
+        {
+            return err(id, "title: up to 60 characters");
+        }
+        utils.setScriptVar(planet, gm_news.VAR_TEXT, text);
+        utils.setScriptVar(planet, gm_news.VAR_TITLE, title);
+        return ok(id, "set scene=" + scene + " chars=" + text.length());
     }
 
     /** Marks what the "world" verb placed; its value is the id of the change it belongs to. */
