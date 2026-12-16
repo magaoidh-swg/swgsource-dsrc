@@ -20,6 +20,8 @@ public class gm_actor extends script.base_script
     public static final int TEXT_MAX = 400;
     // minimum seconds between two "heard" events from one actor
     public static final int HEARD_GAP = 1;
+    // seconds after spawning in which near is reported once and left not at all (the volume settles)
+    public static final int SETTLE = 10;
 
     private static void event(obj_id self, String kind, obj_id who, String text) throws InterruptedException
     {
@@ -40,6 +42,7 @@ public class gm_actor extends script.base_script
 
     public int OnAttach(obj_id self) throws InterruptedException
     {
+        utils.setScriptVar(self, VAR + ".born", getGameTime());
         createTriggerVolume(VOLUME, NEAR_RANGE, true);
         return SCRIPT_CONTINUE;
     }
@@ -64,6 +67,12 @@ public class gm_actor extends script.base_script
     {
         if (VOLUME.equals(volumeName) && isPlayer(breacher))
         {
+            String seen = VAR + ".near." + breacher;
+            if (settling(self) && utils.hasScriptVar(self, seen))
+            {
+                return SCRIPT_CONTINUE;
+            }
+            utils.setScriptVar(self, seen, 1);
             event(self, "near", breacher, null);
             react(self, "near", breacher);
         }
@@ -72,14 +81,19 @@ public class gm_actor extends script.base_script
 
     public int OnTriggerVolumeExited(obj_id self, String volumeName, obj_id breacher) throws InterruptedException
     {
-        if (VOLUME.equals(volumeName) && isPlayer(breacher))
+        if (VOLUME.equals(volumeName) && isPlayer(breacher) && !settling(self))
         {
             event(self, "left", breacher, null);
         }
         return SCRIPT_CONTINUE;
     }
 
-    /** One event per threshold: the first hit, half health, a quarter. */
+    private static boolean settling(obj_id self) throws InterruptedException
+    {
+        return utils.hasScriptVar(self, VAR + ".born") && getGameTime() - utils.getIntScriptVar(self, VAR + ".born") < SETTLE;
+    }
+
+    /** One event per threshold: the first hit, half health, a quarter. A killing blow runs no reaction. */
     public int OnCreatureDamaged(obj_id self, obj_id attacker, obj_id weapon, int[] damage) throws InterruptedException
     {
         int max = getMaxHealth(self);
@@ -96,12 +110,16 @@ public class gm_actor extends script.base_script
         {
             total += d;
         }
-        String numbers = "damage=" + total + " health=" + getHealth(self) + "/" + max;
+        boolean lethal = getHealth(self) <= 0;
+        String numbers = "damage=" + total + " health=" + getHealth(self) + "/" + max + (lethal ? " lethal" : "");
         String[] kinds = { "attacked", "half", "low" };
         for (int s = seen + 1; s <= stage; ++s)
         {
             event(self, kinds[s - 1], attacker, numbers);
-            react(self, kinds[s - 1], attacker);
+            if (!lethal)
+            {
+                react(self, kinds[s - 1], attacker);
+            }
         }
         return SCRIPT_CONTINUE;
     }
@@ -161,15 +179,22 @@ public class gm_actor extends script.base_script
     private static void react(obj_id self, String when, obj_id who) throws InterruptedException
     {
         String base = VAR + ".react." + when;
+        String did = "";
         if (hasObjVar(self, base + ".say"))
         {
-            chat.chat(self, getStringObjVar(self, base + ".say"));
+            String line = getStringObjVar(self, base + ".say");
+            chat.chat(self, line);
+            did = "said \"" + line + "\"";
         }
         if (hasObjVar(self, base + ".then"))
         {
             String[] detail = new String[1];
             act(self, getStringObjVar(self, base + ".then"), who, new dictionary(), detail);
-            event(self, "reacted", who, when + ": " + detail[0]);
+            did += (did.isEmpty() ? "" : "; ") + detail[0];
+        }
+        if (!did.isEmpty())
+        {
+            event(self, "reacted", who, when + ": " + did);
         }
     }
 
