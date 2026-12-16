@@ -1371,7 +1371,10 @@ public class gm_bridge_player extends script.base_script
                 quest.put("questDescription", utils.getStringScriptVar(self, CHRONICLE + ".text"));
                 quest.put("quest_creator_id", self);
                 quest.put("quest_creator_name", utils.getStringScriptVar(self, CHRONICLE + ".by"));
-                quest.put("quest_creator_station_id", 0);
+                // The player's own station id: the game then treats the quest as self-made, so it opens no rating
+                // window (whose chronicler payout would go to the creator id, this player) and pays no chronicle
+                // tokens. The name shown is still the chronicler's.
+                quest.put("quest_creator_station_id", getPlayerStationId(self));
                 quest.put("totalTasks", n);
                 for (int i = 0; i < n; ++i)
                 {
