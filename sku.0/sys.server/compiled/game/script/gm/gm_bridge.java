@@ -59,7 +59,7 @@ public class gm_bridge extends script.base_script
     /** The protocol this bridge speaks (swg-gamemaster docs/design/gm-bridge-protocol.md). */
     public static final int PROTOCOL = 2;
     /** The version of the bridge's scripts. Raised with every change to the bridge. */
-    public static final int VERSION = 8;
+    public static final int VERSION = 9;
 
     // Console context has no self: never call base_class helpers that use getSelf() (messageTo, LOG).
     private static String handle(String method, String strParam) throws InterruptedException

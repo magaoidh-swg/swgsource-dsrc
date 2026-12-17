@@ -552,7 +552,7 @@ public class gm_bridge_player extends script.base_script
         return -1;
     }
 
-    /** Ground quests, as the QA quest tool does them: list, status, grant, complete (an active quest), clear. */
+    /** Ground quests, as the QA quest tool does them: list, status, grant, complete (an active quest), clear; and signal, as the game's own sender does it. */
     private static boolean doQuest(obj_id self, dictionary p, String[] detail) throws InterruptedException
     {
         String action = gm_bridge_lib.str(p, "action");
@@ -589,8 +589,74 @@ public class gm_bridge_player extends script.base_script
         switch (action)
         {
             case "status":
-                detail[0] = state;
+            {
+                // The steps of this quest that wait for a signal, read as the game's own handler reads them.
+                StringBuilder waits = new StringBuilder();
+                String own = questGetQuestName(questId);
+                for (String[] w : signalWaits(self))
+                {
+                    if (w[0].equals(own))
+                    {
+                        waits.append(" | waits task=").append(w[1]).append(" signals=").append(signalCounts(self, w));
+                    }
+                }
+                detail[0] = state + waits;
                 return true;
+            }
+            case "signal":
+            {
+                // Wake a step that waits for a signal, as the game's own sender does (groundquests.sendSignal).
+                // The game's handler wakes EVERY waiting step that listens for the name, in every quest of the
+                // player, so the signal is sent only when exactly one step listens: the one in this quest.
+                String signal = gm_bridge_lib.str(p, "signal");
+                if (!signal.matches("[A-Za-z0-9_-]{1,64}"))
+                {
+                    detail[0] = "signal: a signal name of letters, digits, _ and - (1 to 64)";
+                    return false;
+                }
+                if (!active)
+                {
+                    detail[0] = state + " (only an active quest can get a signal)";
+                    return false;
+                }
+                String own = questGetQuestName(questId);
+                String[] target = null;
+                List<String> others = new ArrayList<>();
+                StringBuilder waitsFor = new StringBuilder();
+                for (String[] w : signalWaits(self))
+                {
+                    if (w[0].equals(own))
+                    {
+                        waitsFor.append(waitsFor.length() == 0 ? "" : ",").append(w[2]);
+                    }
+                    if (!listensFor(w[2], signal))
+                    {
+                        continue;
+                    }
+                    if (target == null && w[0].equals(own))
+                    {
+                        target = w;
+                    }
+                    else
+                    {
+                        others.add(shortQuest(w[0]) + " task " + w[1]);
+                    }
+                }
+                if (target == null)
+                {
+                    detail[0] = "quest " + name + " does not wait for signal " + signal + (waitsFor.length() == 0 ? " (no step of it waits for a signal now)" : " (it waits for: " + waitsFor + ")");
+                    return false;
+                }
+                if (!others.isEmpty())
+                {
+                    detail[0] = "not sent: signal " + signal + " would also wake " + String.join(", ", others) + " (the game wakes every step that waits for it)";
+                    return false;
+                }
+                String before = signalCounts(self, target);
+                groundquests.sendSignal(self, signal);
+                detail[0] = "sent signal " + signal + " to quest " + name + " task " + target[1] + " (before: " + before + "); the game moves the step on in a moment: read status";
+                return true;
+            }
             case "grant":
             {
                 if (active)
@@ -639,6 +705,71 @@ public class gm_bridge_player extends script.base_script
                 detail[0] = "unknown action " + action;
                 return false;
         }
+    }
+
+    /**
+     * The steps that wait for a signal, from the objvars the game's wait_for_signal script keeps on the player
+     * (quest.wait_for_signal.<quest>.<task>, set when a step starts and removed when it ends): exactly the
+     * list its questSignal handler walks. Each is { quest, task, SIGNAL_NAME (comma list), NUM_REQUIRED (at least 1) }.
+     */
+    private static List<String[]> signalWaits(obj_id self) throws InterruptedException
+    {
+        List<String[]> waits = new ArrayList<>();
+        String root = groundquests.getTaskTypeObjVar(self, "wait_for_signal");
+        obj_var_list quests = root == null ? null : getObjVarList(self, root);
+        for (int i = 0; quests != null && i < quests.getNumItems(); ++i)
+        {
+            String quest = quests.getObjVar(i).getName();
+            int questId = questGetQuestId(quest);
+            obj_var_list tasks = getObjVarList(self, root + "." + quest);
+            for (int j = 0; questId != 0 && tasks != null && j < tasks.getNumItems(); ++j)
+            {
+                String task = tasks.getObjVar(j).getName();
+                int taskId = utils.stringToInt(task);
+                if (taskId < 0 || taskId > 15)
+                {
+                    continue;
+                }
+                String names = groundquests.getTaskStringDataEntry(questId, taskId, "SIGNAL_NAME");
+                int needed = groundquests.getTaskIntDataEntry(questId, taskId, "NUM_REQUIRED"); // -1 with no column: one signal
+                waits.add(new String[] { quest, task, names == null ? "" : names, Integer.toString(Math.max(1, needed)) });
+            }
+        }
+        return waits;
+    }
+
+    /** Whether a step's SIGNAL_NAME list holds the name, matched as the game's handler matches it (split on commas, exact). */
+    private static boolean listensFor(String names, String signal) throws InterruptedException
+    {
+        if (names == null || names.isEmpty())
+        {
+            return false;
+        }
+        for (String one : split(names, ','))
+        {
+            if (one.equals(signal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Each signal name of a waiting step with the signals counted so far: name(got/needed). */
+    private static String signalCounts(obj_id self, String[] w) throws InterruptedException
+    {
+        StringBuilder out = new StringBuilder();
+        String base = groundquests.getTaskTypeObjVar("wait_for_signal") + "." + w[0] + "." + w[1] + ".";
+        for (String one : w[2].isEmpty() ? new String[0] : split(w[2], ','))
+        {
+            out.append(out.length() == 0 ? "" : ",").append(one).append('(').append(getIntObjVar(self, base + one + ".count")).append('/').append(w[3]).append(')');
+        }
+        return out.length() == 0 ? "(no signal name in the table)" : out.toString();
+    }
+
+    private static String shortQuest(String quest)
+    {
+        return quest.startsWith("quest/") ? quest.substring(6) : quest;
     }
 
     /** Faction, as gm.cmd cmdSetFaction and cmdSetFactionStanding do it for a player. Rebel, Imperial or neutral only. */
