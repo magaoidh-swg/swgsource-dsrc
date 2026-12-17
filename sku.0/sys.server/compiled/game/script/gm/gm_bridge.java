@@ -59,7 +59,7 @@ public class gm_bridge extends script.base_script
     /** The protocol this bridge speaks (swg-gamemaster docs/design/gm-bridge-protocol.md). */
     public static final int PROTOCOL = 2;
     /** The version of the bridge's scripts. Raised with every change to the bridge. */
-    public static final int VERSION = 6;
+    public static final int VERSION = 7;
 
     // Console context has no self: never call base_class helpers that use getSelf() (messageTo, LOG).
     private static String handle(String method, String strParam) throws InterruptedException
@@ -197,8 +197,9 @@ public class gm_bridge extends script.base_script
     }
 
     /**
-     * What this bridge is: "protocol=<n> bridge=<n> verbs=<a,b,...> eval=<0/1> scene=<scene>". The
+     * What this bridge is: "protocol=<n> bridge=<n> verbs=<a,b,...> eval=<0/1> scene=<scene> detached=1". The
      * verbs are the methods the console can call on this class, so the list cannot fall behind.
+     * detached=1: an object "world" or "prop" places loses its template's scripts unless the call says scripts=keep.
      */
     private static String doHello(String id)
     {
@@ -213,7 +214,7 @@ public class gm_bridge extends script.base_script
         }
         java.util.Collections.sort(verbs);
         return ok(id, "protocol=" + PROTOCOL + " bridge=" + VERSION + " verbs=" + String.join(",", verbs) + " eval=" + (evalOn() ? "1" : "0")
-                + " scene=" + getCurrentSceneName());
+                + " scene=" + getCurrentSceneName() + " detached=1");
     }
 
     /** A row of the engine's table of map categories. The engine refuses an unknown one without a word. */
@@ -830,6 +831,8 @@ public class gm_bridge extends script.base_script
      *   place: kind=npc|object, change, scene, x, z; answers "objects=<oid>" and, for characters,
      *          "actors=<oid>,<oid>". The object of an npc change is its keeper (gm.gm_world), which
      *          is not seen in the game: it spawns the characters and puts back the defeated.
+     *          An object loses its template's scripts (a terminal's menu does nothing) unless
+     *          scripts=keep; the characters of an npc change keep theirs.
      *   check: oids; answers "alive=<oid>,..." for those that are still there
      *   remove: oids; destroys those this verb placed (a keeper takes its characters with it, and
      *          a place the "map" verb hung on it leaves the map); answers "removed=<oid>,..."
@@ -975,10 +978,20 @@ public class gm_bridge extends script.base_script
             {
                 return err(id, "template: object/static/....iff or object/tangible/....iff");
             }
+            String scripts = gm_bridge_lib.str(q, "scripts");
+            if (!scripts.isEmpty() && !scripts.equals("keep"))
+            {
+                return err(id, "scripts: keep, or leave it out");
+            }
             obj_id o = createObject(template, center);
             if (!isIdValid(o))
             {
                 return err(id, "the object could not be created (unknown template?)");
+            }
+            if (!scripts.equals("keep"))
+            {
+                // the template's own scripts (a bank's, a terminal's menu) act no more
+                detachAllScripts(o);
             }
             if (!name.isEmpty())
             {
