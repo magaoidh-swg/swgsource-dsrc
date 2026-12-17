@@ -59,7 +59,7 @@ public class gm_bridge extends script.base_script
     /** The protocol this bridge speaks (swg-gamemaster docs/design/gm-bridge-protocol.md). */
     public static final int PROTOCOL = 2;
     /** The version of the bridge's scripts. Raised with every change to the bridge. */
-    public static final int VERSION = 5;
+    public static final int VERSION = 6;
 
     // Console context has no self: never call base_class helpers that use getSelf() (messageTo, LOG).
     private static String handle(String method, String strParam) throws InterruptedException
@@ -409,6 +409,14 @@ public class gm_bridge extends script.base_script
     private static final float PLACE_INSIDE = 0.25f;
     private static final int PLACE_COVER_ALL = 511;
     private static final float PLACE_SIGHT_HEIGHT = 1.5f;
+    // LineOfSightCache::checkLOS keeps canSee's first answer per looker for lineOfSightCacheDurationMs (1500, from the
+    // frame's start) and target x rounded toward zero to lineOfSightLocationRoundValue (5): Location::operator< compares
+    // scene, cell and x only. The x strips this bridge asked, "anchor scene x" -> { call, x, y, z of the first point },
+    // kept twice as long as the cache, since its entries expire only at a frame's start.
+    private static final float PLACE_SIGHT_ROUND = 5f;
+    private static final long PLACE_SIGHT_SHARED_MS = 3000;
+    private static final java.util.HashMap<String, double[]> PLACE_SIGHT_ASKED = new java.util.HashMap<String, double[]>();
+    private static long placeBegan;
     private static final long PLACE_SEARCH_MS = 400;
     private static final float[] PLACE_RINGS = { 3f, 6f, 9f, 12f, 15f, 20f, 30f, 40f };
     private static final float[] PLACE_DX = { 0f, 0.7071f, 1f, 0.7071f, 0f, -0.7071f, -1f, -0.7071f };
@@ -423,6 +431,9 @@ public class gm_bridge extends script.base_script
      * in rings around it as "s|..." ("s|none", or "s|late" after 400 ms), lines escaped as \n.
      * v: 1 the anchor sees the point 1.5 m above the ground, 0 not, - no anchor (or none here), ? the
      * game could not say. canSee says yes for an object that does not exist, so the anchor is checked.
+     * Since bridge 6, v is not trusted, and says why: @ the point is within a building's bounds (canSee
+     * asks it as a point of the open world), ~ canSee answered from its cache, for another point asked
+     * shortly before with the same x rounded to 5 m. A bad point is still one canSee answered 0 for.
      */
     private static String doPlace(String id, dictionary q) throws InterruptedException
     {
@@ -461,6 +472,14 @@ public class gm_bridge extends script.base_script
             }
         }
         long began = System.currentTimeMillis();
+        placeBegan = began;
+        for (java.util.Iterator<double[]> it = PLACE_SIGHT_ASKED.values().iterator(); it.hasNext(); )
+        {
+            if (began - it.next()[0] > PLACE_SIGHT_SHARED_MS)
+            {
+                it.remove();
+            }
+        }
         StringBuilder sb = new StringBuilder();
         boolean[] bad = new boolean[1];
         for (float[] p : pts)
@@ -588,9 +607,26 @@ public class gm_bridge extends script.base_script
         }
         catch (Throwable t) { }
         int v = -1;
+        String untrusted = "";
         if (anchor != null)
         {
-            try { v = canSee(anchor, new location(px, (Float.isNaN(h) ? 0f : h) + PLACE_SIGHT_HEIGHT, pz, scene)) ? 1 : 0; } catch (Throwable t) { }
+            float py = (Float.isNaN(h) ? 0f : h) + PLACE_SIGHT_HEIGHT;
+            String key = anchor + " " + scene + " " + (px - px % PLACE_SIGHT_ROUND);
+            double[] first = PLACE_SIGHT_ASKED.get(key);
+            if (first == null)
+            {
+                PLACE_SIGHT_ASKED.put(key, new double[] { placeBegan, px, py, pz });
+            }
+            else if (first[0] != placeBegan || first[1] != px || first[2] != py || first[3] != pz)
+            {
+                // the same point again is its own answer only within one call: one frame, where the cache does not expire
+                untrusted = "~";
+            }
+            if (inside <= 1f)
+            {
+                untrusted = "@";
+            }
+            try { v = canSee(anchor, new location(px, py, pz, scene)) ? 1 : 0; } catch (Throwable t) { }
         }
         bad[0] = (w == 1 && !(d < PLACE_WATER_DEPTH)) || rise > PLACE_RISE_MAX || (c == PLACE_COVER_ALL && n > 0) || inside <= PLACE_INSIDE || v == 0;
         return (Math.round(px * 10f) / 10f) + "|" + (Math.round(pz * 10f) / 10f)
@@ -601,7 +637,7 @@ public class gm_bridge extends script.base_script
                 + "|c=" + (c < 0 ? "?" : String.valueOf(c))
                 + "|n=" + (n < 0 ? "?" : String.valueOf(n))
                 + "|b=" + b
-                + "|v=" + (anchor == null ? "-" : v < 0 ? "?" : String.valueOf(v));
+                + "|v=" + (anchor == null ? "-" : !untrusted.isEmpty() ? untrusted : v < 0 ? "?" : String.valueOf(v));
     }
 
     /** The game's weathers by index (setWeatherData), with the wind the game's /admin setWeather (gm.cmd) gives each. */
