@@ -2172,6 +2172,7 @@ public class gm_bridge_player extends script.base_script
      *   kind=yesno: yes and no
      *   kind=list:  choices, 2 to 8 of them, each 1 to 80 characters, separated by |
      *   kind=text:  a line the player types (the game allows 127 characters)
+     *   kind=ok:    a message with OK only; OK answers "yes" (bridge 8)
      * ask is the id the caller gives the question; title is up to 60 characters, text 1 to 1000.
      */
     private static boolean doAsk(obj_id self, dictionary p, String[] detail) throws InterruptedException
@@ -2236,8 +2237,11 @@ public class gm_bridge_player extends script.base_script
             case "text":
                 pid = sui.inputbox(self, self, text, sui.OK_CANCEL, title, sui.INPUT_NORMAL, null, "gmBridgeAnswer", null);
                 break;
+            case "ok":
+                pid = sui.msgbox(self, self, text, sui.OK_ONLY, title, sui.MSG_NORMAL, "gmBridgeAnswer");
+                break;
             default:
-                detail[0] = "kind: yesno, list or text";
+                detail[0] = "kind: yesno, list, text or ok";
                 return false;
         }
         if (pid < 0)
@@ -2289,6 +2293,10 @@ public class gm_bridge_player extends script.base_script
                     answer = "choice";
                     sb.append(",\"index\":").append(row).append(",\"text\":").append(gm_bridge_lib.json(choices[row]));
                 }
+            }
+            else if (kind.equals("ok"))
+            {
+                answer = "yes";
             }
             else
             {

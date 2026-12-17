@@ -59,7 +59,7 @@ public class gm_bridge extends script.base_script
     /** The protocol this bridge speaks (swg-gamemaster docs/design/gm-bridge-protocol.md). */
     public static final int PROTOCOL = 2;
     /** The version of the bridge's scripts. Raised with every change to the bridge. */
-    public static final int VERSION = 7;
+    public static final int VERSION = 8;
 
     // Console context has no self: never call base_class helpers that use getSelf() (messageTo, LOG).
     private static String handle(String method, String strParam) throws InterruptedException
@@ -196,10 +196,19 @@ public class gm_bridge extends script.base_script
         return "true".equalsIgnoreCase(getConfigSetting("GameServer", "gmBridgeEval"));
     }
 
+    /** A [CharacterBuilder] switch read as the builder terminal reads it (terminal_character_builder.checkConfigSetting). */
+    private static boolean builderOn(String key)
+    {
+        String v = getConfigSetting("CharacterBuilder", key);
+        return v != null && (v.equalsIgnoreCase("true") || v.equals("1"));
+    }
+
     /**
-     * What this bridge is: "protocol=<n> bridge=<n> verbs=<a,b,...> eval=<0/1> scene=<scene> detached=1". The
-     * verbs are the methods the console can call on this class, so the list cannot fall behind.
+     * What this bridge is: "protocol=<n> bridge=<n> verbs=<a,b,...> eval=<0/1> scene=<scene> detached=1
+     * builder=<0/1> builderCredits=<0/1>". The verbs are the methods the console can call on this class, so
+     * the list cannot fall behind.
      * detached=1: an object "world" or "prop" places loses its template's scripts unless the call says scripts=keep.
+     * builder, builderCredits: [CharacterBuilder] builderEnabled and creditsEnabled are on (bridge 8).
      */
     private static String doHello(String id)
     {
@@ -214,7 +223,8 @@ public class gm_bridge extends script.base_script
         }
         java.util.Collections.sort(verbs);
         return ok(id, "protocol=" + PROTOCOL + " bridge=" + VERSION + " verbs=" + String.join(",", verbs) + " eval=" + (evalOn() ? "1" : "0")
-                + " scene=" + getCurrentSceneName() + " detached=1");
+                + " scene=" + getCurrentSceneName() + " detached=1 builder=" + (builderOn("builderEnabled") ? "1" : "0")
+                + " builderCredits=" + (builderOn("creditsEnabled") ? "1" : "0"));
     }
 
     /** A row of the engine's table of map categories. The engine refuses an unknown one without a word. */

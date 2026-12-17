@@ -147,6 +147,11 @@ public class gm_chronicle extends script.base_script
 
     public int ChroniclesMessageBoxCompleted(obj_id self, dictionary params) throws InterruptedException
     {
+        // runs before quest_holocron's handler (attached last), so the page's phase is still there (issue #313)
+        int page = params.getInt("pageId");
+        LIVE_LOG("gm_bridge", "ChroniclesMessageBoxCompleted page=" + page + " button=" + params.getString("buttonPressed")
+                + " phase=" + utils.getStringScriptVar(self, pgc_quests.getPhaseStringVarName(page, "message_box"))
+                + " task=" + utils.getStringScriptVar(self, pgc_quests.getTaskStringVarName(page, "message_box")) + " inDevice=" + inDevice(self));
         lookSoon(self);
         return SCRIPT_CONTINUE;
     }
