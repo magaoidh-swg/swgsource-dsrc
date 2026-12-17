@@ -968,6 +968,12 @@ public class gm_bridge_player extends script.base_script
             detail[0] = "chronicle: not one of this player's active chronicles (the chronicle verb's status lists them)";
             return false;
         }
+        String scripts = gm_bridge_lib.str(p, "scripts");
+        if (!scripts.isEmpty() && !scripts.equals("keep"))
+        {
+            detail[0] = "scripts: keep, or leave it out";
+            return false;
+        }
         location at = getLocation(self);
         if (!gm_bridge_lib.str(p, "x").isEmpty() && !gm_bridge_lib.str(p, "z").isEmpty())
         {
@@ -985,6 +991,11 @@ public class gm_bridge_player extends script.base_script
         {
             detail[0] = "the object could not be created (unknown template?)";
             return false;
+        }
+        if (!scripts.equals("keep"))
+        {
+            // the template's own scripts (a bank's, a terminal's menu) act no more; gm.gm_prop, attached below, gives "use"
+            detachAllScripts(made);
         }
         setName(made, name);
         setObjVar(made, gm_prop.VAR + ".player", getPlayerName(self));
