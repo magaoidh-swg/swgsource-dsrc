@@ -2307,6 +2307,10 @@ public class gm_bridge_player extends script.base_script
      * the prompt. The client counts down by itself and does not close the bar at zero, and a second bar is
      * drawn over the first: so an open bar is closed first, and gmBridgeTimerEnd closes this one at zero if it
      * is still the open one. Nothing is saved: the page id is a script variable on the player.
+     * Each step is checked, as the game's own countdown does (sui.countdownTimerSUI): when setting the page,
+     * showing it, keeping its id or scheduling its end fails, the page is closed and forgotten, and the
+     * answer is a failure. An open bar that cannot be closed (the player's client is not connected) is
+     * a failure too, and no new bar is drawn.
      */
     private boolean doTimer(obj_id self, dictionary p, String[] detail) throws InterruptedException
     {
@@ -2332,31 +2336,50 @@ public class gm_bridge_player extends script.base_script
         }
         text = pgc_quests.useFilteredQuestText(text);
         String closed = closeTimer(self, -1);
+        if (closed == null)
+        {
+            detail[0] = "the open bar (page=" + utils.getIntScriptVar(self, TIMER_VAR) + ") could not be closed; no new bar";
+            return false;
+        }
+        closed = closed.isEmpty() ? "" : " (" + closed + ")";
         int pid = createSUIPage(sui.SUI_COUNTDOWNTIMER, self, self, "noHandler");
         if (pid < 0)
         {
             detail[0] = "the bar could not be opened" + closed;
             return false;
         }
-        setSUIProperty(pid, sui.COUNTDOWNTIMER_PROMPT, sui.PROP_TEXT, text);
-        setSUIProperty(pid, sui.THIS, sui.COUNTDOWNTIMER_TIMEVALUE, elapsed + "," + seconds);
-        showSUIPage(pid);
-        utils.setScriptVar(self, TIMER_VAR, pid);
         dictionary end = new dictionary();
         end.put("pageId", pid);
-        messageTo(self, "gmBridgeTimerEnd", end, seconds - elapsed, false);
+        if (!setSUIProperty(pid, sui.COUNTDOWNTIMER_PROMPT, sui.PROP_TEXT, text)
+                || !setSUIProperty(pid, sui.THIS, sui.COUNTDOWNTIMER_TIMEVALUE, elapsed + "," + seconds)
+                || !showSUIPage(pid)
+                || !utils.setScriptVar(self, TIMER_VAR, pid)
+                || !messageTo(self, "gmBridgeTimerEnd", end, seconds - elapsed, false))
+        {
+            // a partial bar: close it (a page never shown is only dropped) and forget its id
+            forceCloseSUIPage(pid);
+            if (utils.hasScriptVar(self, TIMER_VAR) && utils.getIntScriptVar(self, TIMER_VAR) == pid)
+            {
+                utils.removeScriptVar(self, TIMER_VAR);
+            }
+            detail[0] = "the bar could not be opened" + closed;
+            return false;
+        }
         detail[0] = "timer shown page=" + pid + " seconds=" + seconds + " left=" + (seconds - elapsed) + closed;
         return true;
     }
 
     /**
      * timer_close: closes the bridge's countdown bar of the player. With page (the id narrate how=timer
-     * answered), only that bar: a later one is left open.
+     * answered), only that bar: a later one is left open. Answers "closed page=<n>" when it closed, "gone
+     * page=<n>" when the game no longer has that page (both forget it), and a failure, keeping the id, when
+     * the page is there but cannot be closed.
      */
     private static boolean doTimerClose(obj_id self, dictionary p, String[] detail) throws InterruptedException
     {
         String page = gm_bridge_lib.str(p, "page");
-        if (!page.isEmpty() && !page.matches("[0-9]{1,9}"))
+        long pageId = page.matches("[0-9]{1,10}") ? Long.parseLong(page) : -1;
+        if (!page.isEmpty() && (pageId < 0 || pageId > Integer.MAX_VALUE))
         {
             detail[0] = "page: the page id narrate how=timer answered, or leave it out";
             return false;
@@ -2367,17 +2390,29 @@ public class gm_bridge_player extends script.base_script
             return true;
         }
         int open = utils.getIntScriptVar(self, TIMER_VAR);
-        if (!page.isEmpty() && Integer.parseInt(page) != open)
+        if (!page.isEmpty() && pageId != open)
         {
             detail[0] = "page " + page + " is not the open bar (page=" + open + "); left open";
             return false;
         }
-        closeTimer(self, open);
-        detail[0] = "closed page=" + open;
+        String closed = closeTimer(self, open);
+        if (closed == null)
+        {
+            detail[0] = "page " + open + " could not be closed (the player's client is not connected); still the open bar";
+            return false;
+        }
+        detail[0] = closed;
         return true;
     }
 
-    /** Closes the open bar (any, with pid -1; else only that page). Answers " (closed page=<n>)", or "". */
+    /**
+     * Closes the open bar (any, with pid -1; else only that page). Answers "" when there is none to close,
+     * "closed page=<n>" when it closed, "gone page=<n>" when the game no longer has the page (the player's
+     * pages are dropped at logout), forgetting the id in both; null, keeping the id, when the page is there
+     * but could not be closed. forceCloseSUIPage fails only for a missing page or a page whose player has no
+     * client (ServerUIManager::closePage); setting a property, which only the bridge's own page would carry
+     * and which is never shown, tells the two apart (it fails only for a missing page).
+     */
     private static String closeTimer(obj_id self, int pid) throws InterruptedException
     {
         if (!utils.hasScriptVar(self, TIMER_VAR) || (pid >= 0 && utils.getIntScriptVar(self, TIMER_VAR) != pid))
@@ -2385,12 +2420,27 @@ public class gm_bridge_player extends script.base_script
             return "";
         }
         int open = utils.getIntScriptVar(self, TIMER_VAR);
-        forceCloseSUIPage(open);
+        String result;
+        if (forceCloseSUIPage(open))
+        {
+            result = "closed page=" + open;
+        }
+        else if (!setSUIProperty(open, sui.THIS, "gmBridgeProbe", "1"))
+        {
+            result = "gone page=" + open;
+        }
+        else
+        {
+            return null;
+        }
         utils.removeScriptVar(self, TIMER_VAR);
-        return " (closed page=" + open + ")";
+        return result;
     }
 
-    /** The bar's time is over: close it, if it is still the open bar (a later bar is not closed by an earlier timer). */
+    /**
+     * The bar's time is over: close it, if it is still the open bar (a later bar is not closed by an earlier
+     * timer). A bar that cannot be closed now keeps its id; the next timer or timer_close tries again.
+     */
     public int gmBridgeTimerEnd(obj_id self, dictionary params) throws InterruptedException
     {
         closeTimer(self, params.getInt("pageId"));

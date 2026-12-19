@@ -798,6 +798,10 @@ public class gm_bridge extends script.base_script
      *          mark, [A-Za-z0-9_.:-]{1,40}); answers "set scene=<scene> chars=<n> ttl=<s>"
      *   clear: scene; the terminals show the game's own headline again; answers "cleared scene=<scene>"
      *   get:   scene; answers "set=0 scene=<scene>", or "set=1 scene=<scene> chars=<n> left=<s> stamp=<stamp>"
+     *          (stamp= is always there, empty when the edition has none)
+     * The title and the text are passed through the game's text filter before they are kept (players
+     * read them in a message box); chars= counts the filtered text. A scene whose planet object this
+     * game server does not have (yet) is refused before anything is read or written.
      */
     private static String doNews(String id, dictionary q) throws InterruptedException
     {
@@ -808,6 +812,10 @@ public class gm_bridge extends script.base_script
             return err(id, "this game server runs " + getCurrentSceneName() + ", not " + scene);
         }
         obj_id planet = getPlanetByName(scene);
+        if (!isIdValid(planet))
+        {
+            return err(id, "planet unavailable: this game server has no planet object for " + scene);
+        }
         if (action.equals("clear"))
         {
             utils.removeScriptVarTree(planet, "gm_news");
@@ -815,13 +823,14 @@ public class gm_bridge extends script.base_script
         }
         if (action.equals("get"))
         {
-            if (!gm_news.showing(planet))
+            int now = getCalendarTime();
+            if (!gm_news.showing(planet, now))
             {
                 return ok(id, "set=0 scene=" + scene);
             }
             String stamp = utils.getStringScriptVar(planet, gm_news.VAR_STAMP);
             return ok(id, "set=1 scene=" + scene + " chars=" + utils.getStringScriptVar(planet, gm_news.VAR_TEXT).length()
-                    + " left=" + (utils.getIntScriptVar(planet, gm_news.VAR_UNTIL) - getCalendarTime()) + " stamp=" + (stamp == null ? "" : stamp));
+                    + " left=" + (utils.getIntScriptVar(planet, gm_news.VAR_UNTIL) - now) + " stamp=" + (stamp == null ? "" : stamp));
         }
         if (!action.equals("set"))
         {
@@ -848,16 +857,15 @@ public class gm_bridge extends script.base_script
         {
             return err(id, "title: up to 60 characters");
         }
-        utils.setScriptVar(planet, gm_news.VAR_TEXT, text);
-        utils.setScriptVar(planet, gm_news.VAR_TITLE, title);
-        utils.setScriptVar(planet, gm_news.VAR_UNTIL, getCalendarTime() + ttl);
-        if (stamp.isEmpty())
+        text = pgc_quests.useFilteredQuestText(text);
+        title = title.isEmpty() ? title : pgc_quests.useFilteredQuestText(title);
+        utils.removeScriptVarTree(planet, "gm_news");
+        if (!utils.setScriptVar(planet, gm_news.VAR_TEXT, text) || !utils.setScriptVar(planet, gm_news.VAR_TITLE, title)
+                || !utils.setScriptVar(planet, gm_news.VAR_UNTIL, getCalendarTime() + ttl)
+                || (!stamp.isEmpty() && !utils.setScriptVar(planet, gm_news.VAR_STAMP, stamp)))
         {
-            utils.removeScriptVar(planet, gm_news.VAR_STAMP);
-        }
-        else
-        {
-            utils.setScriptVar(planet, gm_news.VAR_STAMP, stamp);
+            utils.removeScriptVarTree(planet, "gm_news");
+            return err(id, "the edition could not be kept on the planet object; the terminals show the game's own headline");
         }
         return ok(id, "set scene=" + scene + " chars=" + text.length() + " ttl=" + ttl);
     }
@@ -915,15 +923,13 @@ public class gm_bridge extends script.base_script
     }
 
     /**
-     * Who holds a war score category, as "<imperial percent|unknown>:<points>". The engine's
-     * getGcwImperialScorePercentile answers 50 both for a tie and for no score: with no master guild
-     * object (ServerUniverse::getGcwImperialScorePercentile), for a category the guild has not counted
-     * (GuildObject::getGcwImperialScorePercentile), and for an unknown category or under one point on both
-     * sides together (Pvp::calculateGcwImperialScorePercentile). The score itself is kept on the Tatooine
-     * planet object as the objvars gcwScore.Imp.<category> and gcwScore.Reb.<category>, two numbers each,
-     * scaled by 1000 and removed when they fall to 0 (PlanetObject::adjustGcwImperialScore and its decay).
-     * So under one point in all is "unknown", and a 50 from the native while those numbers say otherwise is
-     * "unknown" too: the game has not counted it yet.
+     * Who holds a war score category, as "<imperial percent|unknown>:<points>", both from the same raw
+     * score. The score is kept on the Tatooine planet object as the objvars gcwScore.Imp.<category> and
+     * gcwScore.Reb.<category>, two numbers each, scaled by 1000 and removed when they fall to 0
+     * (PlanetObject::adjustGcwImperialScore and its decay). The percent is the engine's own formula on
+     * those numbers (Pvp::calculateGcwImperialScorePercentile: imperial * 100 / total, rounded down),
+     * not the master guild's cached value, which can be older or absent. Under one point on both sides
+     * together the engine calls it a tie; here it is "unknown".
      */
     private static String gcwStatus(obj_id tatooine, String category) throws InterruptedException
     {
@@ -934,12 +940,7 @@ public class gm_bridge extends script.base_script
         {
             return "unknown:" + points;
         }
-        int percent = getGcwImperialScorePercentile(category);
-        if (percent == 50 && imperial * 100 / total != 50)
-        {
-            return "unknown:" + points;
-        }
-        return percent + ":" + points;
+        return (imperial * 100 / total) + ":" + points;
     }
 
     /** One side's score of a category, as the engine adds it up: the two numbers of the objvar, each at least 0. */

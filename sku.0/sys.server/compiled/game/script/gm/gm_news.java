@@ -12,7 +12,9 @@ import script.library.utils;
  * there is none, or its time is over, the game's own war headline is shown as before. The edition
  * is kept in script variables on the planet object: in memory, on this game server, gone with a
  * restart. The game master sends it again, each time with a new time limit (ttl), so a game master
- * that stops sending leaves the game's own headline behind. Contract: swg-gamemaster
+ * that stops sending leaves the game's own headline behind. The bridge keeps the title and the text
+ * already passed through the game's text filter. When this game server has no planet object for the
+ * scene, there is no edition and the game's own headline is shown. Contract: swg-gamemaster
  * docs/design/gm-bridge-protocol.md.
  */
 public class gm_news extends script.base_script
@@ -31,16 +33,16 @@ public class gm_news extends script.base_script
     /** Script variable on a terminal: the mark of the newest headline this terminal has shown. */
     public static final String VAR_SHOWN = "gm_news.shown";
 
-    /** Whether the planet has an edition whose time is not over. */
-    public static boolean showing(obj_id planet) throws InterruptedException
+    /** Whether the planet (a valid object) has an edition whose time is not over at now (calendar seconds). */
+    public static boolean showing(obj_id planet, int now) throws InterruptedException
     {
-        return utils.hasScriptVar(planet, VAR_TEXT) && utils.getIntScriptVar(planet, VAR_UNTIL) > getCalendarTime();
+        return isIdValid(planet) && utils.hasScriptVar(planet, VAR_TEXT) && utils.getIntScriptVar(planet, VAR_UNTIL) > now;
     }
 
     public int OnObjectMenuSelect(obj_id self, obj_id player, int item) throws InterruptedException
     {
         obj_id planet = getPlanetByName(getCurrentSceneName());
-        if (item != menu_info_types.ITEM_USE || !showing(planet))
+        if (item != menu_info_types.ITEM_USE || !showing(planet, getCalendarTime()))
         {
             return SCRIPT_CONTINUE;
         }
