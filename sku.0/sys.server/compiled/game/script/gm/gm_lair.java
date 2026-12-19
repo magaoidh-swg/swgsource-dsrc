@@ -10,10 +10,12 @@ import script.library.*;
  * one on that lair only. It is the stock script in every handler; it adds only what happens at the moment the lair
  * makes something, before the handler that made it goes on:
  *  - spawnMobile, through which the stock script makes every creature of the lair's first wave, its later waves, its
- *    defenders and its respawns: the creature it returns is marked (gm_bridge_lib.payout) and stamped with the lair's
- *    lease (gm.gm_lease) at once, so it goes with the lease on its own;
- *  - handleSpawnBossMonster: the stock handler, with the mark and the stamp between the boss's creation and the
- *    startCombat it is given;
+ *    defenders and its respawns: nothing is made while the lair's lease stamp is not the live lease's (the stock
+ *    callers check what it returns); the creature it returns is marked (gm_bridge_lib.payout) and stamped with the
+ *    lair's lease (gm.gm_lease) at once, so it goes with the lease on its own, and a creature whose stamp or script
+ *    cannot be put on it is destroyed at once and logged (gm_bridge_lib.lairCreature: fail closed);
+ *  - handleSpawnBossMonster: the stock handler, making no boss while the stamp is not live, with the mark and the stamp
+ *    between each boss's creation and the startCombat it is given; a boss that fails them is destroyed, never fights;
  *  - setHpAndXpValues, which the stock script calls on the lair's objective (the building or object players destroy)
  *    as soon as it is made: with xp=none the objective gets combat.zeroXP too, since its destruction pays combat
  *    experience through the same check (systems.combat.credit_for_kills, xp.assessCombatResults). It never gets the
@@ -30,9 +32,13 @@ public class gm_lair extends script.systems.npc_lair.npc_lair
     /** The stock method, then the creature it made is marked and stamped. Every other spawnMobile comes here. */
     public obj_id spawnMobile(String name, obj_id target, int level, boolean randomLoc) throws InterruptedException
     {
+        obj_id lair = getSelf();
+        if (!live(lair))
+        {
+            return null; // the lease this lair was placed under is over: it makes nothing more, and goes at its next look
+        }
         obj_id mobile = super.spawnMobile(name, target, level, randomLoc);
-        made(getSelf(), mobile);
-        return mobile;
+        return made(lair, mobile) ? mobile : null;
     }
 
     /** The stock method, then the objective gets combat.zeroXP when the lair was placed with xp=none. */
@@ -68,6 +74,10 @@ public class gm_lair extends script.systems.npc_lair.npc_lair
         {
             return SCRIPT_CONTINUE;
         }
+        if (!live(self))
+        {
+            return SCRIPT_CONTINUE; // no boss under a lease that is over
+        }
         location spawnLoc = getLocation(self);
         obj_id target = params.getObjId("npc_lair");
         int lairLevel = getIntObjVar(self, "spawning.intDifficultyLevel");
@@ -75,11 +85,10 @@ public class gm_lair extends script.systems.npc_lair.npc_lair
         {
             int baseLevel = utils.dataTableGetInt(CREATURE_TABLE, bossMonster, "BaseLevel");
             obj_id mobile = baseLevel < lairLevel ? create.object(bossMonster, spawnLoc, lairLevel) : create.object(bossMonster, spawnLoc);
-            if (!isIdValid(mobile))
+            if (!made(self, mobile))
             {
-                continue;
+                continue; // not created, or destroyed at once: it never fights
             }
-            made(self, mobile);
             setObjVar(mobile, "npc_lair.target", target);
             stopFloating(mobile);
             obj_id[] enemies = getPlayerCreaturesInRange(self, 65.0f);
@@ -92,18 +101,23 @@ public class gm_lair extends script.systems.npc_lair.npc_lair
         return SCRIPT_CONTINUE;
     }
 
-    /** A creature the lair just made: the payout marks the lair asks for, and the lair's lease stamp with gm.gm_lease. */
-    private static void made(obj_id lair, obj_id mobile) throws InterruptedException
+    /** Whether the lease this lair was placed under is the live one: only then does it make a creature. */
+    private static boolean live(obj_id lair) throws InterruptedException
+    {
+        return isIdValid(lair) && hasObjVar(lair, gm_bridge_lib.LEASE_STAMP) && gm_bridge_lib.leaseLive(getStringObjVar(lair, gm_bridge_lib.LEASE_STAMP));
+    }
+
+    /**
+     * A creature the lair just made: the payout marks the lair asks for, and the lair's lease stamp with gm.gm_lease.
+     * False when it was not made, or failed them and was destroyed at once (gm_bridge_lib.lairCreature).
+     */
+    private static boolean made(obj_id lair, obj_id mobile) throws InterruptedException
     {
         if (!isIdValid(lair) || !isIdValid(mobile))
         {
-            return;
+            return false;
         }
-        gm_bridge_lib.payout(mobile, hasObjVar(lair, gm_bridge_lib.PAYOUT_NO_LOOT), hasObjVar(lair, gm_bridge_lib.PAYOUT_NO_XP));
         String stamp = hasObjVar(lair, gm_bridge_lib.LEASE_STAMP) ? getStringObjVar(lair, gm_bridge_lib.LEASE_STAMP) : null;
-        if (stamp != null && !stamp.isEmpty())
-        {
-            gm_bridge_lib.leasePlaced(mobile, stamp);
-        }
+        return gm_bridge_lib.lairCreature(lair, mobile, stamp, hasObjVar(lair, gm_bridge_lib.PAYOUT_NO_LOOT), hasObjVar(lair, gm_bridge_lib.PAYOUT_NO_XP));
     }
 }

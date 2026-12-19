@@ -59,7 +59,33 @@ public class gm_bridge extends script.base_script
     public String lease(String q) throws InterruptedException { return handle("lease", q); }
     public String interest(String q) throws InterruptedException { return handle("interest", q); }
     public String effect(String q) throws InterruptedException { return handle("effect", q); }
-    public String handback(String q) throws InterruptedException { return handle("handback", q); }
+    public String handback(String q) throws InterruptedException
+    {
+        // bridge 10: the console's alone; not an eval's code nor another script's (see fromConsole)
+        if (!fromConsole())
+        {
+            String id = gm_bridge_lib.parseQuery(q).getString("id");
+            return err(id == null || !id.matches("[A-Za-z0-9_-]{1,40}") ? "-" : id, "handback: only the game's console calls it (not an eval, not another script)");
+        }
+        return handle("handback", q);
+    }
+
+    /**
+     * Whether this call came from the game's console command (bridge 10): the outermost Java frame is the engine's
+     * console entry (script_entry.runConsoleHandler, called from the game's C++), and no code an eval compiled is on the
+     * stack. handback's actions are accepted only so. It keeps handback out of an eval's reach; it is no isolation
+     * boundary: whoever may run an eval runs code in this Java VM and is trusted like an operator.
+     */
+    private static boolean fromConsole()
+    {
+        StackTraceElement[] st = new Throwable().getStackTrace();
+        if (st.length == 0 || gm_bridge_lib.evalOnStack())
+        {
+            return false;
+        }
+        StackTraceElement outer = st[st.length - 1];
+        return outer.getClassName().equals("script.script_entry") && outer.getMethodName().equals("runConsoleHandler");
+    }
 
     /** The protocol this bridge speaks (swg-gamemaster docs/design/gm-bridge-protocol.md). */
     public static final int PROTOCOL = 2;
@@ -291,7 +317,8 @@ public class gm_bridge extends script.base_script
      * interest, and what it placed removes itself within LEASE_LOOK seconds (gm.gm_lease). A renew of a
      * live lease keeps its id; a renew that finds none (the first, after off, after a lapse) starts a new
      * id, and whatever was placed under an earlier one goes even so (gm_bridge_lib.leasePlaced).
-     *   renew: ttl (60 to 3600 seconds from now); answers "lease=1 left=<ttl> scene=<scene>"
+     *   renew: ttl (60 to 3600 seconds from now); answers "lease=1 left=<ttl> scene=<scene>". Refused while this game
+     *          server is in handback mode: "handback: this game server is in handback mode (handback action=resume first)".
      *   off:   ends it now; answers "lease=0 left=0 scene=<scene>"
      *   get:   answers "lease=<0/1> left=<s> scene=<scene>"
      */
@@ -300,6 +327,10 @@ public class gm_bridge extends script.base_script
         String action = gm_bridge_lib.str(q, "action");
         if (action.equals("renew"))
         {
+            if (gm_bridge_lib.handbackMode())
+            {
+                return err(id, "handback: this game server is in handback mode (handback action=resume first)");
+            }
             String ttlText = gm_bridge_lib.str(q, "ttl");
             int ttl = ttlText.matches("[0-9]{1,5}") ? Integer.parseInt(ttlText) : -1;
             if (ttl < gm_bridge_lib.LEASE_MIN || ttl > gm_bridge_lib.LEASE_MAX)
@@ -360,30 +391,39 @@ public class gm_bridge extends script.base_script
 
     /**
      * handback without a player (bridge 10), on the game server the line is sent to (game <pid>). No lease is needed.
+     * Only from the console (handback, fromConsole).
      *   read (or no action): what the bridge changed that the game keeps for everyone, so its removal can be
-     *          checked. The only such change is the login message (the objvar galaxyMessage on the Tatooine
-     *          planet object, set by "motd"; the game's own /setLoginMessage sets the same, so it may not be the
-     *          bridge's). Answers "motd=<0/1> mode=<0/1> scene=<scene>", mode being handback mode here. Read only.
-     *   clean: handback mode on for this game server only (in its memory: gm_bridge_lib.handbackModeId, a new id),
-     *          and a clean job queued for each character this game server is authoritative for (the players of
-     *          its world, getAllPlayers over the whole planet, each one present here), HANDBACK_BATCH a second:
-     *          the n-th character's job is sent n / HANDBACK_BATCH seconds later, stamped with the mode's id, and
-     *          does nothing if that is not the live mode's id when it runs. A character who logs in on this game
-     *          server while the mode is on is cleaned the same way. Answers "mode=1 queued=<n> scene=<scene>".
-     *   resume: handback mode off for this game server; the jobs still queued do nothing. Answers "mode=0 scene=<scene>".
+     *          checked. The only such change is the login message (the objvar galaxyMessage on the Tatooine planet
+     *          object, set by "motd"; the game's own /setLoginMessage sets the same, so it may not be the bridge's).
+     *          Answers "motd=<0/1> mode=<0/1> scene=<scene>", mode being handback mode here. Read only.
+     *   clean: handback mode on for this game server only (in its memory: gm_bridge_lib.handbackModeId, a new id), and
+     *          the lease here ended, exactly as "lease action=off" ends it: what the bridge placed removes itself within
+     *          LEASE_LOOK seconds and no observer writes an event; while the mode is on a renewal is refused. Then a
+     *          clean job queued for each character this game server is authoritative for (the players of its world,
+     *          getAllPlayers over the whole planet, each one present here), HANDBACK_BATCH a second: the n-th
+     *          character's message is sent 1 + n / HANDBACK_BATCH seconds later (never inside this call), stamped with
+     *          the mode's id and this process's token, and the character carries the mode it was queued in
+     *          (gm_bridge_player.HANDBACK_QUEUED). Each ends in one "handback" event (gm_bridge_player). A character
+     *          whose login or arrival is on this game server while the mode is on is cleaned the same way.
+     *          Answers "mode=1 lease=0 queued=<n> scene=<scene>".
+     *   resume: handback mode off for this game server, and nothing else: no lease is taken and nothing is attached
+     *          again (the observer comes back at each character's next login, the lease when the service renews it).
+     *          The jobs still queued or running end "stopped". Answers "mode=0 scene=<scene>".
      */
     private static String doHandbackHere(String id, dictionary q) throws InterruptedException
     {
         String action = gm_bridge_lib.str(q, "action");
         if (action.equals("resume"))
         {
-            gm_bridge_lib.setHandbackMode(null);
+            setHandbackMode(null);
             return ok(id, "mode=0 scene=" + getCurrentSceneName());
         }
         if (action.equals("clean"))
         {
-            String mode = gm_bridge_lib.setHandbackMode(id);
+            String mode = setHandbackMode(id);
+            gm_bridge_lib.setLease(0); // the mode ends the lease here, as lease action=off does
             String scene = getCurrentSceneName();
+            String proc = gm_bridge_lib.processToken();
             obj_id[] near = getAllPlayers(new location(0, 0, 0, scene), HANDBACK_REACH);
             int queued = 0;
             for (obj_id p : near == null ? new obj_id[0] : near)
@@ -395,13 +435,15 @@ public class gm_bridge extends script.base_script
                 dictionary d = new dictionary();
                 d.put("id", id);
                 d.put("mode", mode);
-                // remoteMessageTo, not messageTo: messageTo needs a self
-                if (remoteMessageTo(p, "gmHandbackClean", d.pack(), queued / HANDBACK_BATCH, false, null, null))
+                d.put("proc", proc);
+                // remoteMessageTo, not messageTo: messageTo needs a self; a delay of a second at least, never inline
+                if (remoteMessageTo(p, "gmHandbackClean", d.pack(), 1 + queued / HANDBACK_BATCH, false, null, null))
                 {
+                    utils.setScriptVar(p, gm_bridge_player.HANDBACK_QUEUED, mode);
                     ++queued;
                 }
             }
-            return ok(id, "mode=1 queued=" + queued + " scene=" + scene);
+            return ok(id, "mode=1 lease=0 queued=" + queued + " scene=" + scene);
         }
         if (!action.isEmpty() && !action.equals("read"))
         {
@@ -413,6 +455,19 @@ public class gm_bridge extends script.base_script
             return err(id, "this game server has no tatooine planet object");
         }
         return ok(id, "motd=" + (hasObjVar(planet, MOTD_VAR) ? "1" : "0") + " mode=" + (gm_bridge_lib.handbackMode() ? "1" : "0") + " scene=" + getCurrentSceneName());
+    }
+
+    /** Turn handback mode on with a new id (returned), or off (null; returns ""). The console's alone (doHandbackHere). */
+    private static String setHandbackMode(String requestId)
+    {
+        if (requestId == null)
+        {
+            System.clearProperty(gm_bridge_lib.HANDBACK_PROPERTY);
+            return "";
+        }
+        String modeId = requestId + "." + System.currentTimeMillis();
+        System.setProperty(gm_bridge_lib.HANDBACK_PROPERTY, modeId);
+        return modeId;
     }
 
     /** handback action=clean without a player: at most this many characters' clean jobs start in one second. */
@@ -1451,7 +1506,7 @@ public class gm_bridge extends script.base_script
                 return err(id, "the character could not be created (unknown mobile?)");
             }
             return ok(id, "objects=" + gm_bridge_lib.oidString(keeper) + " actors=" + actors + gm_bridge_lib.payoutWords(noLoot, noXp)
-                    + (noLoot ? "" : " stock=" + stock));
+                    + (noLoot ? "" : " stock=" + (stock.length() == 0 ? "none" : stock.toString())));
         }
         else
         {

@@ -128,12 +128,14 @@ public class gm_news extends script.base_script
         }
         sui.msgbox(player, player, utils.getStringScriptVar(planet, VAR_TEXT), sui.OK_ONLY, utils.getStringScriptVar(planet, VAR_TITLE), "noHandler");
         String stamp = utils.getStringScriptVar(planet, VAR_STAMP);
-        if (stamp != null && !stamp.equals(utils.getStringScriptVar(self, VAR_SHOWN)))
+        // bridge 10: without the service's lease nothing is written (the edition still shows until its time is over)
+        boolean leased = gm_bridge_lib.leased();
+        if (leased && stamp != null && !stamp.equals(utils.getStringScriptVar(self, VAR_SHOWN)))
         {
             utils.setScriptVar(self, VAR_SHOWN, stamp);
         }
         // a player who read the headline needs no call-out for it
-        if (stamp != null && !stamp.isEmpty() && !heard(player, stamp))
+        if (leased && stamp != null && !stamp.isEmpty() && !heard(player, stamp))
         {
             hear(player, stamp);
         }

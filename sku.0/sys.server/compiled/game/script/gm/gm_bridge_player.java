@@ -62,6 +62,7 @@ public class gm_bridge_player extends script.base_script
 
     public int OnLogout(obj_id self) throws InterruptedException
     {
+        endCleanAtLogout(self); // bridge 10: a clean that runs, or is queued, answers now
         utils.removeScriptVarTree(self, INTEREST); // interests do not outlive the session
         writeLoginEvent(self, "logout");
         return SCRIPT_CONTINUE;
@@ -825,13 +826,26 @@ public class gm_bridge_player extends script.base_script
     public static final int HANDBACK_MAX = 1000;
     /** At most this many characters of items in one answer; the rest is the next page (from), or "+<n> more". */
     public static final int HANDBACK_CHARS = 2000;
-    /** A clean job looks at no more than this many objects in one step; the next step is a message to self. */
-    public static final int HANDBACK_STEP = 200;
+    /** A clean job's step spends no more than this many units (an object looked at, a container listed). */
+    public static final int HANDBACK_STEP = 50;
+    /** All the clean jobs of one game server process together spend no more than this many units a second (takeBudget). */
+    public static final int HANDBACK_RATE = 400;
+    /** Seconds between two steps of a clean job: a delay the game defers (a zero-delay message to self runs inline). */
+    public static final float HANDBACK_DELAY = 1.0f;
+    /** The system property that holds this second's spent units: "<second> <units>". */
+    public static final String HANDBACK_RATE_PROPERTY = "gm.bridge.handback.rate";
     /** This script, as attached: the observer goes last, once the character is clean. */
     public static final String OBSERVER = "gm.gm_bridge_player";
-    /** Script variables on a character (memory only) while a clean job runs: the job's stamp, and its list of objects. */
+    /**
+     * Script variables on a character (memory only) for a clean: the live job; the containers still to list and the
+     * listing in hand; the last few jobs whose one answer is written; and the handback mode a clean of the game server
+     * queued it in (set by gm.gm_bridge, taken when its message comes or at the logout).
+     */
     public static final String HANDBACK_JOB = "gm_handback.job";
+    public static final String HANDBACK_TODO = "gm_handback.todo";
     public static final String HANDBACK_ITEMS = "gm_handback.items";
+    public static final String HANDBACK_ENDED = "gm_handback.ended";
+    public static final String HANDBACK_QUEUED = "gm_handback.queued";
 
     /** The bridge's scripts on an object (gm_bridge_lib.BRIDGE_SCRIPTS and no other), "+"-separated, or "none". */
     private static String bridgeScripts(obj_id o) throws InterruptedException
@@ -951,6 +965,11 @@ public class gm_bridge_player extends script.base_script
         }
         if (action.equals("clean"))
         {
+            if (gm_bridge_lib.evalOnStack())
+            {
+                detail[0] = "handback: only the game's console starts a clean (not an eval)";
+                return false;
+            }
             if (!gm_bridge_lib.str(p, "from").isEmpty())
             {
                 detail[0] = "from: not with action=clean (a clean starts at the first object and keeps its own place)";
@@ -971,21 +990,28 @@ public class gm_bridge_player extends script.base_script
     /**
      * Start a clean job for this character (bridge 10, swg-gamemaster#566): "handback action=clean" with a player
      * (how=request), handback mode's job for each character of the game server (how=planet, gmHandbackClean), and the
-     * job queued at a login in handback mode (how=login). The job's stamp is kept on the character (HANDBACK_JOB); a
-     * newer job replaces it, and the older one does nothing more. mode: the handback mode's id the job belongs to, or ""
-     * for a request; a job of a mode that is not the live one when a step runs does nothing more. The work is done by
-     * gmHandbackStep, HANDBACK_STEP objects a message, never in the handler that starts it.
+     * job queued when a character's login or arrival is on a game server in handback mode (how=login: the game runs
+     * OnLogin at every scene's ready, a login or an arrival from another game server). The job is kept on the character
+     * (HANDBACK_JOB: "<how>|<id>|<mode>|<process>|<n>"). A live job it replaces ends here, in its one answer:
+     * "stopped: moved to another game server" when it began on another game server process, else "stopped: superseded
+     * by a newer clean of this character". mode: the handback mode's id the job belongs to, or "" for a request. The
+     * work is done by gmHandbackStep, at least HANDBACK_DELAY seconds later, never in the handler that starts it.
      */
     private static void startClean(obj_id self, String how, String id, String mode, float delay) throws InterruptedException
     {
-        String job = how + ":" + id + ":" + System.nanoTime();
+        String old = utils.getStringScriptVar(self, HANDBACK_JOB);
+        if (old != null && !old.isEmpty())
+        {
+            String[] was = jobParts(old);
+            endJob(self, old, was[0], was[1], false, "handback " + getPlayerName(self) + " stopped: "
+                    + (was[3].equals(gm_bridge_lib.processToken()) ? "superseded by a newer clean of this character; the newer one answers" : "moved to another game server"));
+        }
+        String job = how + "|" + id + "|" + mode + "|" + gm_bridge_lib.processToken() + "|" + System.nanoTime();
         utils.setScriptVar(self, HANDBACK_JOB, job);
+        utils.removeScriptVar(self, HANDBACK_TODO);
         utils.removeScriptVar(self, HANDBACK_ITEMS);
         dictionary d = new dictionary();
         d.put("job", job);
-        d.put("how", how);
-        d.put("id", id);
-        d.put("mode", mode);
         d.put("phase", "clean");
         d.put("at", 0);
         d.put("cleaned", 0);
@@ -993,122 +1019,318 @@ public class gm_bridge_player extends script.base_script
         d.put("checked", 0);
         d.put("left", "");
         d.put("more", 0);
-        messageTo(self, "gmHandbackStep", d, delay, false);
+        messageTo(self, "gmHandbackStep", d, Math.max(delay, HANDBACK_DELAY), false);
+    }
+
+    /** A job's parts: { how, id, mode, process }. */
+    private static String[] jobParts(String job)
+    {
+        String[] p = (job == null ? "" : job).split("\\|", -1);
+        return new String[] { p.length > 0 ? p[0] : "", p.length > 1 ? p[1] : "-", p.length > 2 ? p[2] : "", p.length > 3 ? p[3] : "" };
+    }
+
+    /** Whether this job's one answer was written here already (HANDBACK_ENDED keeps the last few). */
+    private static boolean ended(obj_id self, String job) throws InterruptedException
+    {
+        String done = utils.getStringScriptVar(self, HANDBACK_ENDED);
+        if (done == null || done.isEmpty())
+        {
+            return false;
+        }
+        for (String one : done.split(","))
+        {
+            if (one.equals(job))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
-     * One step of a clean job. The job always starts at the first object: in the phase "clean" it takes the list of
-     * objects once (carried, kept in HANDBACK_ITEMS) and scrubs each that carries something of the bridge's,
-     * HANDBACK_STEP of them a step; after the last it cleans the character itself (the bridge's scripts other than the
-     * observer, its objvar roots, its script variables: interests, a Chronicle draft, a survey's type, the NewsNet
-     * stamps heard). Then the phase "verify" takes the list again, fresh, and reads every object and the character once
-     * more, so an object moved or added between steps is seen. Only when that read finds nothing is the observer
-     * detached, and only when the game says it went is the job reported complete; otherwise the job reports what is
-     * left and the observer stays. The answer, a result for a request and a "handback" event otherwise:
+     * The one end of a job: its answer written (finishClean), the job remembered as ended, and its script variables
+     * gone when it is the live one. Every way a job ends comes here, once.
+     */
+    private static void endJob(obj_id self, String job, String how, String id, boolean ok, String detail) throws InterruptedException
+    {
+        if (job.equals(utils.getStringScriptVar(self, HANDBACK_JOB)))
+        {
+            utils.removeScriptVar(self, HANDBACK_JOB);
+            utils.removeScriptVar(self, HANDBACK_TODO);
+            utils.removeScriptVar(self, HANDBACK_ITEMS);
+        }
+        String done = utils.getStringScriptVar(self, HANDBACK_ENDED);
+        List<String> kept = new ArrayList<>();
+        for (String one : done == null || done.isEmpty() ? new String[0] : done.split(","))
+        {
+            kept.add(one);
+        }
+        kept.add(job);
+        while (kept.size() > 4)
+        {
+            kept.remove(0);
+        }
+        utils.setScriptVar(self, HANDBACK_ENDED, String.join(",", kept));
+        finishClean(self, how, id, ok, detail);
+    }
+
+    /**
+     * Take up to want units of this game server's clean budget for the current second (bridge 10): at most HANDBACK_RATE
+     * units a second for all the clean jobs of this game server process together, a unit being one object looked at or
+     * one container listed. Kept as a system property of the Java VM, like the lease. Returns what was taken (0: none
+     * left this second; the step looks again HANDBACK_DELAY later).
+     */
+    private static int takeBudget(int want)
+    {
+        synchronized (System.getProperties())
+        {
+            long second = System.currentTimeMillis() / 1000L;
+            long at = -1L;
+            int used = 0;
+            try
+            {
+                String[] v = System.getProperty(HANDBACK_RATE_PROPERTY, "-1 0").split(" ");
+                at = Long.parseLong(v[0]);
+                used = Integer.parseInt(v[1]);
+            }
+            catch (Throwable t)
+            {
+                at = -1L;
+            }
+            if (at != second)
+            {
+                used = 0;
+            }
+            int got = Math.max(0, Math.min(want, HANDBACK_RATE - used));
+            System.setProperty(HANDBACK_RATE_PROPERTY, second + " " + (used + got));
+            return got;
+        }
+    }
+
+    /**
+     * One step of a clean job, at most HANDBACK_STEP units of this game server's budget (takeBudget), the next step
+     * HANDBACK_DELAY seconds later (a delay the game defers: a zero-delay message to self would run inside this one).
+     * The job walks the inventory and the datapad from the top, one container's listing at a time (HANDBACK_TODO: the
+     * containers still to list; HANDBACK_ITEMS: the listing being looked at), never listing the whole tree at once. In
+     * the phase "clean" it scrubs each object that carries something of the bridge's; after the last it cleans the
+     * character itself (the bridge's scripts other than the observer, its objvar roots, its script variables:
+     * interests, a Chronicle draft, a survey's type, the NewsNet stamps heard). The phase "verify" walks again from the
+     * top, so an object moved or added between steps is seen, and reads the character once more. Only when that finds
+     * nothing is the observer detached, and only when the game says it went is the job reported clean; otherwise it
+     * reports what is left and the observer stays.
+     *
+     * Every job ends in exactly one answer (endJob), a result for a request and a "handback" event otherwise:
      * "handback <Name> cleaned: items=<objects cleaned> looked=<n> checked=<n> kept=<invulnerable|none>
-     * left=<none|<oid>(scripts=<...> objvars=<...>),...> observer=<detached|stays>", ok only with left=none and
-     * observer=detached. The objvar invulnerable is kept (the game's own GM command sets it too) and named in kept.
+     * left=<none|<oid>(scripts=<...> objvars=<...>),...> observer=<detached|stays>" (ok only with left=none and
+     * observer=detached), "handback <Name> stopped: <why>" (moved to another game server, superseded, handback mode
+     * resumed or replaced, logged out), or "handback <Name> failed: <why>" (a step's error, caught: the observer stays,
+     * so the next login here in handback mode cleans the character). The objvar invulnerable is kept (the game's own GM
+     * command sets it too) and named in kept. Not from an eval's code (gm_bridge_lib.evalOnStack).
      */
     public int gmHandbackStep(obj_id self, dictionary params) throws InterruptedException
     {
-        String job = params.getString("job");
-        String how = params.getString("how");
-        String id = params.getString("id");
-        String mode = params.getString("mode");
-        if (job == null || !job.equals(utils.getStringScriptVar(self, HANDBACK_JOB)))
+        String job = params == null ? null : params.getString("job");
+        if (job == null || job.isEmpty() || gm_bridge_lib.evalOnStack() || ended(self, job))
         {
-            if ("request".equals(how))
+            return SCRIPT_CONTINUE; // not a job, an eval's call, or its one answer is written already
+        }
+        String[] parts = jobParts(job);
+        String how = parts[0];
+        String id = parts[1];
+        String mode = parts[2];
+        String name = getPlayerName(self);
+        boolean here = parts[3].equals(gm_bridge_lib.processToken());
+        if (!job.equals(utils.getStringScriptVar(self, HANDBACK_JOB)) || !here)
+        {
+            // not the live job here: it began on another game server process (the character moved), or a newer one took over
+            endJob(self, job, how, id, false, "handback " + name + " stopped: " + (here ? "superseded by a newer clean of this character; the newer one answers" : "moved to another game server"));
+            return SCRIPT_CONTINUE;
+        }
+        try
+        {
+            String liveMode = gm_bridge_lib.handbackModeId();
+            if (!mode.isEmpty() && !mode.equals(liveMode))
             {
-                gm_bridge_lib.writeResult(id, false, getPlayerName(self), "handback " + getPlayerName(self) + " stopped: a newer clean of this character took over after "
-                        + params.getInt("cleaned") + " objects cleaned; the newer one answers", null);
+                endJob(self, job, how, id, false, "handback " + name + " stopped: " + (liveMode.isEmpty() ? "handback mode was resumed on this game server" : "a newer handback clean of this game server began")
+                        + ", after " + params.getInt("cleaned") + " objects cleaned; the observer stays");
+                return SCRIPT_CONTINUE;
             }
-            return SCRIPT_CONTINUE;
-        }
-        if (mode != null && !mode.isEmpty() && !mode.equals(gm_bridge_lib.handbackModeId()))
-        {
-            endClean(self); // handback mode was resumed, or a newer clean of the game server began: this job does nothing more
-            return SCRIPT_CONTINUE;
-        }
-        if (!gm_bridge_lib.present(self, true))
-        {
-            endClean(self);
-            finishClean(self, how, id, false, "handback " + getPlayerName(self) + " stopped: the player is no longer connected and in the world here, after "
-                    + params.getInt("cleaned") + " objects cleaned; the observer stays");
-            return SCRIPT_CONTINUE;
-        }
-        boolean clean = "clean".equals(params.getString("phase"));
-        obj_id[] items = utils.hasScriptVar(self, HANDBACK_ITEMS) ? utils.getObjIdArrayScriptVar(self, HANDBACK_ITEMS) : null;
-        if (items == null)
-        {
-            items = carried(self); // once for each phase
-            utils.setScriptVar(self, HANDBACK_ITEMS, items);
-        }
-        int at = params.getInt("at");
-        int end = Math.min(items.length, at + HANDBACK_STEP);
-        for (int i = at; i < end; ++i)
-        {
-            if (handbackEntry(items[i]) == null)
+            if (!gm_bridge_lib.present(self, true))
             {
-                continue;
+                endJob(self, job, how, id, false, "handback " + name + " stopped: the player is no longer connected and in the world here, after "
+                        + params.getInt("cleaned") + " objects cleaned; the observer stays");
+                return SCRIPT_CONTINUE;
+            }
+            int budget = takeBudget(HANDBACK_STEP);
+            if (budget <= 0)
+            {
+                messageTo(self, "gmHandbackStep", params, HANDBACK_DELAY, false); // this game server's budget for the second is spent
+                return SCRIPT_CONTINUE;
+            }
+            boolean clean = "clean".equals(params.getString("phase"));
+            if (!walk(self, params, clean, budget))
+            {
+                messageTo(self, "gmHandbackStep", params, HANDBACK_DELAY, false);
+                return SCRIPT_CONTINUE;
             }
             if (clean)
             {
-                scrub(items[i]);
-                params.put("cleaned", params.getInt("cleaned") + 1);
+                scrub(self);
+                utils.removeScriptVarTree(self, INTEREST);
+                utils.removeScriptVarTree(self, CHRONICLE);
+                utils.removeScriptVar(self, SURVEY_VAR);
+                utils.removeScriptVar(self, gm_news.VAR_HEARD);
+                params.put("phase", "verify");
+                params.put("at", 0);
+                messageTo(self, "gmHandbackStep", params, HANDBACK_DELAY, false);
+                return SCRIPT_CONTINUE;
             }
-            else
+            // the verify's last step: the character itself, then the observer only if nothing is left
+            List<String> mine = new ArrayList<>();
+            for (String s : gm_bridge_lib.BRIDGE_SCRIPTS)
             {
-                noteLeft(params, handbackEntry(items[i]));
+                if (!s.equals(OBSERVER) && hasScript(self, s))
+                {
+                    mine.add(s);
+                }
             }
-        }
-        params.put(clean ? "looked" : "checked", params.getInt(clean ? "looked" : "checked") + (end - at));
-        if (end < items.length)
-        {
-            params.put("at", end);
-            messageTo(self, "gmHandbackStep", params, 0.0f, false);
+            String scripts = String.join("+", mine);
+            String objvars = bridgeObjVars(self);
+            if (!scripts.isEmpty() || !objvars.equals("none"))
+            {
+                noteLeft(params, gm_bridge_lib.oidString(self) + "(scripts=" + (scripts.isEmpty() ? "none" : scripts) + " objvars=" + objvars + ")");
+            }
+            String left = params.getString("left");
+            boolean nothingLeft = left == null || left.isEmpty();
+            String detailHead = "handback " + name + " cleaned: items=" + params.getInt("cleaned") + " looked=" + params.getInt("looked") + " checked=" + params.getInt("checked")
+                    + " kept=" + (hasObjVar(self, "invulnerable") ? "invulnerable" : "none") + " left=" + (nothingLeft ? "none" : left + (params.getInt("more") > 0 ? " (+" + params.getInt("more") + " more)" : ""));
+            boolean detached = false;
+            if (nothingLeft)
+            {
+                detached = detachScript(self, OBSERVER) && !hasScript(self, OBSERVER);
+            }
+            endJob(self, job, how, id, nothingLeft && detached, detailHead + " observer=" + (detached ? "detached" : "stays"));
             return SCRIPT_CONTINUE;
         }
-        utils.removeScriptVar(self, HANDBACK_ITEMS);
-        if (clean)
+        catch (InterruptedException e)
         {
-            scrub(self);
-            utils.removeScriptVarTree(self, INTEREST);
-            utils.removeScriptVarTree(self, CHRONICLE);
-            utils.removeScriptVar(self, SURVEY_VAR);
-            utils.removeScriptVar(self, gm_news.VAR_HEARD);
-            params.put("phase", "verify");
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            String why = String.valueOf(t).replace('\n', ' ').replace('\r', ' ');
+            System.err.println("gm.gm_bridge_player: handback step of " + name + " failed: " + why);
+            endJob(self, job, how, id, false, "handback " + name + " failed: " + (why.length() > 200 ? why.substring(0, 200) : why) + ", after "
+                    + params.getInt("cleaned") + " objects cleaned; the observer stays");
+            return SCRIPT_CONTINUE;
+        }
+    }
+
+    /**
+     * One step's walk of the inventory and the datapad, spending at most budget units (an object looked at, a container
+     * listed). The containers still to list (HANDBACK_TODO, the inventory and the datapad at first) and the listing being
+     * looked at (HANDBACK_ITEMS, from params "at") stay on the character between steps; an object that is a container is
+     * added to the list when it is looked at, so each listing is one container's own objects. True when the walk is
+     * over: nothing left to list or look at (the script variables are gone then, ready for the next phase).
+     */
+    private static boolean walk(obj_id self, dictionary params, boolean clean, int budget) throws InterruptedException
+    {
+        List<obj_id> todo = new ArrayList<>();
+        obj_id[] kept = utils.hasScriptVar(self, HANDBACK_TODO) ? utils.getObjIdArrayScriptVar(self, HANDBACK_TODO) : null;
+        obj_id[] items = utils.hasScriptVar(self, HANDBACK_ITEMS) ? utils.getObjIdArrayScriptVar(self, HANDBACK_ITEMS) : null;
+        int at = params.getInt("at");
+        if (kept == null && items == null && at == 0)
+        {
+            // the walk's start: the inventory, then the datapad
+            for (obj_id top : new obj_id[] { utils.getInventoryContainer(self), utils.getPlayerDatapad(self) })
+            {
+                if (isIdValid(top))
+                {
+                    todo.add(top);
+                }
+            }
+        }
+        else if (kept != null)
+        {
+            todo.addAll(java.util.Arrays.asList(kept));
+        }
+        int looked = 0;
+        while (budget > 0)
+        {
+            if (items == null || at >= items.length)
+            {
+                if (todo.isEmpty())
+                {
+                    items = null;
+                    break;
+                }
+                obj_id container = todo.remove(0);
+                --budget;
+                List<obj_id> listing = new ArrayList<>();
+                obj_id[] inside = isIdValid(container) && exists(container) ? getContents(container) : null;
+                for (obj_id o : inside == null ? new obj_id[0] : inside)
+                {
+                    if (isIdValid(o))
+                    {
+                        listing.add(o);
+                    }
+                }
+                items = listing.toArray(new obj_id[0]);
+                at = 0;
+                continue;
+            }
+            obj_id o = items[at++];
+            --budget;
+            ++looked;
+            if (!isIdValid(o) || !exists(o))
+            {
+                continue;
+            }
+            String entry = handbackEntry(o);
+            if (entry != null)
+            {
+                if (clean)
+                {
+                    scrub(o);
+                    params.put("cleaned", params.getInt("cleaned") + 1);
+                }
+                else
+                {
+                    noteLeft(params, entry);
+                }
+            }
+            if (getContainerType(o) != 0)
+            {
+                todo.add(o);
+            }
+        }
+        params.put(clean ? "looked" : "checked", params.getInt(clean ? "looked" : "checked") + looked);
+        boolean done = todo.isEmpty() && (items == null || at >= items.length);
+        if (done)
+        {
+            utils.removeScriptVar(self, HANDBACK_TODO);
+            utils.removeScriptVar(self, HANDBACK_ITEMS);
             params.put("at", 0);
-            messageTo(self, "gmHandbackStep", params, 0.0f, false);
-            return SCRIPT_CONTINUE;
+            return true;
         }
-        // the verify's last step: the character itself, then the observer only if nothing is left
-        List<String> mine = new ArrayList<>();
-        for (String s : gm_bridge_lib.BRIDGE_SCRIPTS)
+        if (todo.isEmpty())
         {
-            if (!s.equals(OBSERVER) && hasScript(self, s))
-            {
-                mine.add(s);
-            }
+            utils.removeScriptVar(self, HANDBACK_TODO); // only the listing in hand is left: it is not the walk's start
         }
-        String scripts = String.join("+", mine);
-        String objvars = bridgeObjVars(self);
-        if (!scripts.isEmpty() || !objvars.equals("none"))
+        else
         {
-            noteLeft(params, gm_bridge_lib.oidString(self) + "(scripts=" + (scripts.isEmpty() ? "none" : scripts) + " objvars=" + objvars + ")");
+            utils.setScriptVar(self, HANDBACK_TODO, todo.toArray(new obj_id[0]));
         }
-        String left = params.getString("left");
-        boolean nothingLeft = left == null || left.isEmpty();
-        boolean detached = false;
-        endClean(self);
-        if (nothingLeft)
+        if (items == null || items.length == 0)
         {
-            detached = detachScript(self, OBSERVER) && !hasScript(self, OBSERVER);
+            utils.removeScriptVar(self, HANDBACK_ITEMS);
         }
-        String detail = "handback " + getPlayerName(self) + " cleaned: items=" + params.getInt("cleaned") + " looked=" + params.getInt("looked") + " checked=" + params.getInt("checked")
-                + " kept=" + (hasObjVar(self, "invulnerable") ? "invulnerable" : "none") + " left=" + (nothingLeft ? "none" : left + (params.getInt("more") > 0 ? " (+" + params.getInt("more") + " more)" : ""))
-                + " observer=" + (detached ? "detached" : "stays");
-        finishClean(self, how, id, nothingLeft && detached, detail);
-        return SCRIPT_CONTINUE;
+        else
+        {
+            utils.setScriptVar(self, HANDBACK_ITEMS, items);
+        }
+        params.put("at", at);
+        return false;
     }
 
     /** Add what the verify found still there to the job's left (at most HANDBACK_CHARS characters, the rest counted in more). */
@@ -1124,17 +1346,10 @@ public class gm_bridge_player extends script.base_script
         params.put("left", left.isEmpty() ? entry : left + "," + entry);
     }
 
-    /** The job's script variables go: the job is over (or replaced, or stopped). */
-    private static void endClean(obj_id self) throws InterruptedException
-    {
-        utils.removeScriptVar(self, HANDBACK_JOB);
-        utils.removeScriptVar(self, HANDBACK_ITEMS);
-    }
-
     /**
-     * The end of a clean job: a request's result, or for a job of handback mode (how=planet or login) a "handback" event,
+     * A job's answer: a request's result, or for a job of handback mode (how=planet or login) a "handback" event,
      * written whatever the lease (it records a removal, not an observation):
-     * {"type":"handback","id":"<id of the clean, or ->","player":..,"oid":..,"how":"planet|login","ok":<bool>,"detail":..}.
+     * {"type":"handback","id":"<id of the clean that set the mode>","player":..,"oid":..,"how":"planet|login","ok":<bool>,"detail":..}.
      */
     private static void finishClean(obj_id self, String how, String id, boolean ok, String detail) throws InterruptedException
     {
@@ -1147,27 +1362,89 @@ public class gm_bridge_player extends script.base_script
                 + ",\"oid\":" + gm_bridge_lib.json(gm_bridge_lib.oidString(self)) + ",\"how\":" + gm_bridge_lib.json(how) + ",\"ok\":" + ok + ",\"detail\":" + gm_bridge_lib.json(detail));
     }
 
-    /** handback action=clean without a player (gm.gm_bridge, one message for each character, stamped with the mode's id). */
+    /**
+     * handback action=clean without a player (gm.gm_bridge: one message for each character it queued, stamped with the
+     * mode's id and the game server process that queued it, at least a second later). Every one ends in one answer: the
+     * job it starts answers, or here "stopped: moved to another game server" (the character's authority is on another
+     * game server process now), "stopped: handback mode was resumed ..." / "a newer handback clean ...", or "stopped:
+     * the player is no longer connected and in the world here". One the logout already answered (OnLogout, while the
+     * character was still queued) does nothing. Not from an eval's code.
+     */
     public int gmHandbackClean(obj_id self, dictionary params) throws InterruptedException
     {
         String mode = params == null ? null : params.getString("mode");
-        if (mode == null || mode.isEmpty() || !mode.equals(gm_bridge_lib.handbackModeId()) || !gm_bridge_lib.present(self, true))
+        if (mode == null || mode.isEmpty() || gm_bridge_lib.evalOnStack())
         {
-            return SCRIPT_CONTINUE; // resumed, replaced by a newer clean, or the character is not here any more
+            return SCRIPT_CONTINUE;
         }
         String id = params.getString("id");
-        startClean(self, "planet", id == null ? "-" : id, mode, 0.0f);
+        id = id == null || id.isEmpty() ? "-" : id;
+        String name = getPlayerName(self);
+        String proc = params.getString("proc");
+        if (proc == null || !proc.equals(gm_bridge_lib.processToken()))
+        {
+            utils.removeScriptVar(self, HANDBACK_QUEUED);
+            finishClean(self, "planet", id, false, "handback " + name + " stopped: moved to another game server before the clean began; the observer stays");
+            return SCRIPT_CONTINUE;
+        }
+        String queued = utils.getStringScriptVar(self, HANDBACK_QUEUED);
+        if (queued == null || queued.isEmpty())
+        {
+            return SCRIPT_CONTINUE; // answered at the logout
+        }
+        if (!mode.equals(queued))
+        {
+            finishClean(self, "planet", id, false, "handback " + name + " stopped: a newer handback clean of this game server began before the clean began; the observer stays");
+            return SCRIPT_CONTINUE; // the newer clean's own message comes for it
+        }
+        utils.removeScriptVar(self, HANDBACK_QUEUED);
+        String liveMode = gm_bridge_lib.handbackModeId();
+        if (!mode.equals(liveMode))
+        {
+            finishClean(self, "planet", id, false, "handback " + name + " stopped: " + (liveMode.isEmpty() ? "handback mode was resumed on this game server" : "a newer handback clean of this game server began")
+                    + " before the clean began; the observer stays");
+            return SCRIPT_CONTINUE;
+        }
+        if (!gm_bridge_lib.present(self, true))
+        {
+            finishClean(self, "planet", id, false, "handback " + name + " stopped: the player is no longer connected and in the world here; the observer stays");
+            return SCRIPT_CONTINUE;
+        }
+        startClean(self, "planet", id, mode, 0.0f);
         return SCRIPT_CONTINUE;
     }
 
     /**
-     * At a login in handback mode (bridge 10): base_player.OnLogin has attached the observer again. The clean is queued
-     * as a message to self a second later, so it runs once the login and the attachment have finished, never inside
-     * OnAttach or OnLogin themselves.
+     * At a login or an arrival in handback mode (bridge 10): base_player.OnLogin has attached the observer again. The
+     * clean is queued as a message to self a second later, so it runs once the login and the attachment have finished,
+     * never inside OnAttach or OnLogin themselves. Its answer carries the id of the clean that set the mode.
      */
     private static void queueLoginClean(obj_id self) throws InterruptedException
     {
-        startClean(self, "login", "-", gm_bridge_lib.handbackModeId(), 1.0f);
+        String mode = gm_bridge_lib.handbackModeId();
+        startClean(self, "login", gm_bridge_lib.handbackRequestId(mode), mode, 1.0f);
+    }
+
+    /**
+     * At a logout (bridge 10): a clean job that runs ends now, in its one answer, and so does a clean of handback mode
+     * still queued for the character (gm.gm_bridge set HANDBACK_QUEUED when it queued it). The observer stays: the next
+     * login on a game server in handback mode cleans the character.
+     */
+    private static void endCleanAtLogout(obj_id self) throws InterruptedException
+    {
+        String name = getPlayerName(self);
+        String job = utils.getStringScriptVar(self, HANDBACK_JOB);
+        if (job != null && !job.isEmpty())
+        {
+            String[] parts = jobParts(job);
+            endJob(self, job, parts[0], parts[1], false, "handback " + name + " stopped: the player logged out; the observer stays, and a login on a game server in handback mode cleans them");
+        }
+        String queued = utils.getStringScriptVar(self, HANDBACK_QUEUED);
+        if (queued != null && !queued.isEmpty())
+        {
+            utils.removeScriptVar(self, HANDBACK_QUEUED);
+            finishClean(self, "planet", gm_bridge_lib.handbackRequestId(queued), false, "handback " + name + " stopped: the player logged out before the clean began; the observer stays, and a login on a game server in handback mode cleans them");
+        }
     }
 
     public int gmBridgeDo(obj_id self, dictionary p) throws InterruptedException

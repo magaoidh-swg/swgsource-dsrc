@@ -256,6 +256,13 @@ public class gm_bridge_lib extends script.base_script
         return (Long)leaseNow()[0] > 0L;
     }
 
+    /** Whether stamp is the id of the live lease (bridge 10): something stamped with it may be made or stand now. */
+    public static boolean leaseLive(String stamp)
+    {
+        String live = leaseId();
+        return stamp != null && !stamp.isEmpty() && !live.isEmpty() && stamp.equals(live);
+    }
+
     /** The id of the live lease, "" without one. */
     public static String leaseId()
     {
@@ -456,12 +463,40 @@ public class gm_bridge_lib extends script.base_script
     public static final String[] BRIDGE_SCRIPTS = { "gm.gm_bridge_player", "gm.gm_chronicle", "gm.gm_prop", "gm.gm_actor", "gm.gm_world", "gm.gm_lease", "gm.gm_news" };
 
     /**
+     * A creature a lair of the bridge's made (bridge 10): marked with what it pays, stamped with the lair's lease and
+     * given gm.gm_lease. Fails closed: when the stamp is not the live lease's, or the stamp or the script cannot be put
+     * on it, the creature is destroyed at once, one line goes to the game server's log, and false is returned (the
+     * caller then does nothing more with it: no combat, no target).
+     */
+    public static boolean lairCreature(obj_id lair, obj_id mobile, String stamp, boolean noLoot, boolean noXp) throws InterruptedException
+    {
+        if (!isIdValid(mobile))
+        {
+            return false;
+        }
+        payout(mobile, noLoot, noXp);
+        String why = leaseLive(stamp) ? leasePlaced(mobile, stamp) : "the lair's lease stamp is not the live lease's";
+        if (why == null && !hasScript(mobile, "gm.gm_lease"))
+        {
+            why = "gm.gm_lease is not on it";
+        }
+        if (why == null)
+        {
+            return true;
+        }
+        System.err.println("gm.gm_lair: lair " + oidString(lair) + " destroyed creature " + oidString(mobile) + " (" + getTemplateName(mobile) + ") at once: " + why);
+        destroyObject(mobile);
+        return false;
+    }
+
+    /**
      * Handback mode (bridge 10, swg-gamemaster#566): set by "handback action=clean" without a player, ended by
-     * "handback action=resume". Kept like the lease, as a system property of this game server's Java VM, in memory
-     * only: a game server starts without it, and no other game server sees it. Its value is the mode's id, a new one
-     * for each clean; every clean job the mode queues carries it and does nothing once it is not the live one (after
-     * resume, or a newer clean). While it is on, a character that logs in on this game server is cleaned
-     * (gm.gm_bridge_player) and the observer detaches itself again.
+     * "handback action=resume", both only from the game's console (gm.gm_bridge sets it; nothing here does). Kept like
+     * the lease, as a system property of this game server's Java VM, in memory only: a game server starts without it,
+     * and no other game server sees it. Its value is "<id of the clean>.<millis>", a new one for each clean; every
+     * clean job the mode queues carries it and ends ("stopped") once it is not the live one (after resume, or a newer
+     * clean). While it is on, this game server holds no lease (entering the mode ended it, and a renewal is refused),
+     * and a character whose login or arrival is here is cleaned (gm.gm_bridge_player).
      */
     public static final String HANDBACK_PROPERTY = "gm.bridge.handback";
 
@@ -476,17 +511,45 @@ public class gm_bridge_lib extends script.base_script
         return !handbackModeId().isEmpty();
     }
 
-    /** Turn handback mode on with a new id (returned), or off (null; returns ""). */
-    public static String setHandbackMode(String requestId)
+    /** The id of the clean request a handback mode id belongs to ("<id>.<millis>"), or "-". */
+    public static String handbackRequestId(String modeId)
     {
-        if (requestId == null)
+        int dot = modeId == null ? -1 : modeId.lastIndexOf('.');
+        return dot > 0 ? modeId.substring(0, dot) : "-";
+    }
+
+    /** This game server process's own token (bridge 10), made once and kept in memory: a job says where it began. */
+    public static final String PROCESS_PROPERTY = "gm.bridge.process";
+
+    public static String processToken()
+    {
+        synchronized (System.getProperties())
         {
-            System.clearProperty(HANDBACK_PROPERTY);
-            return "";
+            String token = System.getProperty(PROCESS_PROPERTY);
+            if (token == null || token.isEmpty())
+            {
+                token = Long.toString(System.currentTimeMillis(), 36) + Long.toString(System.nanoTime() & 0xffffffL, 36);
+                System.setProperty(PROCESS_PROPERTY, token);
+            }
+            return token;
         }
-        String modeId = requestId + "." + System.currentTimeMillis();
-        System.setProperty(HANDBACK_PROPERTY, modeId);
-        return modeId;
+    }
+
+    /**
+     * Whether code an eval compiled (script.gm.eval.*) is on the current stack (bridge 10). The handback entry points
+     * refuse such a call. This keeps the entry points out of an eval's reach; it is no isolation boundary: an eval runs
+     * in the game's Java VM with everything it can reach, so whoever may run an eval is trusted like an operator.
+     */
+    public static boolean evalOnStack()
+    {
+        for (StackTraceElement frame : new Throwable().getStackTrace())
+        {
+            if (frame.getClassName().startsWith("script.gm.eval."))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** The game's storyteller items; its immediate_effect rows are the effects the bridge plays (bridge 10). */
