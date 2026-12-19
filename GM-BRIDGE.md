@@ -131,13 +131,13 @@ hint that a grant is on its way, never as a figure to add to the score.
 
 ## Windows and what closes them (bridge 10)
 
-The bridge opens these windows on a player's client (`hello` answers
-`askEnds=1` for the closing described here):
+The bridge opens these windows on a player's client. The `hello` reply marks
+the closing behavior with `askEnds=1` and the lease requirement with `leaseOpens=1`.
 
 | Window | Opened by | What closes it |
 | --- | --- | --- |
-| `ask` (`yesno`, `list`, `text`, `ok`) | `gmBridgeDo` `ask` | The player (Yes, No, OK, Cancel or the window's close), which writes the one `answer` event. Its time: `seconds` (1 to 3600, default 3600), after which `gmBridgeAskEnd` closes it. The end of its lease: a window opened under a lease is closed by `gmBridgeWindowLook`, every 30 seconds while such a window is open, once that lease is not the live one (it ran out, `lease action=off`, handback mode, or a new lease since). `ask action=close ask=<id>`: every window of that question at once. A handback clean of the character. The logout (the engine drops the player's pages; the bridge drops their records). |
-| The countdown bar (`narrate how=timer`) | `gmBridgeDo` `narrate` | Its time (`gmBridgeTimerEnd`), the next bar, `timer_close`; from bridge 10 also the end of its lease (`gmBridgeWindowLook`, as above) and a handback clean. |
+| `ask` (`yesno`, `list`, `text`, `ok`) | `gmBridgeDo` `ask` with a live lease on the player's game server | The player (Yes, No, OK, Cancel or the window's close), which writes the one `answer` event. Its time: `seconds` (1 to 3600, default 3600), after which `gmBridgeAskEnd` closes it. The end of its lease: `gmBridgeWindowLook` checks every 30 seconds while a window is open and closes it once its lease has ended or changed. `ask action=close ask=<id>`: every window of that question at once. A handback clean of the character. The logout (the engine drops the player's pages; the bridge drops their records). |
+| The countdown bar (`narrate how=timer`) | `gmBridgeDo` `narrate` with a live lease on the player's game server | Its time (`gmBridgeTimerEnd`), the next bar, `timer_close`, the end of its lease (`gmBridgeWindowLook`, as above) or a handback clean. |
 | `narrate how=box` | `gmBridgeDo` `narrate` | The player only, or the logout. It has no lifetime, no handler and no record: it answers nothing. |
 | The NewsNet edition (`gm.gm_news`, Read Headline) | the terminal's menu | The player only, or the logout. It has no lifetime, no handler and no record. |
 
@@ -162,30 +162,36 @@ nothing is written:
   at the same second and can run later under load (`MessageToQueue` delivers a
   message only once its whole-second time is strictly below the frame's), so a
   click that comes before `gmBridgeAskEnd` has run can still be past the end;
-- the window was opened under a lease (`gm_ask.<page id>.lease` is not empty)
-  and that is still the live lease: a click between the lease's end and the
-  next 30 second look is refused the same way. A window opened without a lease
-  never answers;
+- the window's lease (`gm_ask.<page id>.lease`) is still live. A click between
+  the lease's end and the next 30 second look is refused the same way;
 - no close of it has failed (below).
 
 The first click that answers forgets its window and closes every other window
 open for the same question id before its one `answer` event (the service may
 open one question on two pages): one question gives one answer.
 
-While a handback clean of the character runs (from `handback action=clean`,
-or handback mode's clean of it, until its one answer), `ask` and
-`narrate how=timer` open nothing and fail with
-`a handback clean of this character is running; no window opens until it ends`.
-`ask action=close` still works. The clean closes the windows in its first
+The player's authoritative game server checks these conditions when it
+handles the forwarded open request. The console replies `OK <id> accepted`
+on dispatch. A refusal comes back as a `result` event with the same request
+id and `ok: false`.
+
+- Without a live lease, `ask` open fails with
+  `ask: this game server holds no live lease; no window opens` and
+  `narrate how=timer` fails with
+  `narrate: this game server holds no live lease; no window opens`.
+- With a live lease, both opens fail during a handback clean of the
+  character with
+  `a handback clean of this character is running; no window opens until it ends`.
+- If the question's end cannot be queued, `ask` closes the window again
+  and fails with `the window could not be given its time; closed again`.
+
+`ask action=close` works during a clean and without a lease. The clean closes the windows in its first
 phase and once more right before it detaches the observer; if a page still
 cannot be closed then, the clean fails
 (`handback <Name> failed: a window could not be closed (page=<ids>), after <n> objects cleaned; the observer stays`)
 and the observer stays, so no page is left without its handler and its end. `ask action=close` answers the result
 `closed ask=<id> page=<page id>[,...]`, or `no window ask=<id>` (also ok) when
-none of that question is open. A window opened without a lease closes only at
-its time, by the player, by `action=close`, at a clean or at the logout. When
-the window's end cannot be queued the window is closed again and `ask` fails
-(`the window could not be given its time; closed again`).
+none of that question is open.
 
 `forceCloseSUIPage` fails only for a page the game no longer has or a player
 whose client is not connected; a property set on the page tells the two apart,

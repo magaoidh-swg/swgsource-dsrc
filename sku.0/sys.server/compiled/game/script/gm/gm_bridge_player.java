@@ -1036,6 +1036,7 @@ public class gm_bridge_player extends script.base_script
 
     /** The refusal of a new window or bar while cleaning. */
     private static final String CLEANING = "a handback clean of this character is running; no window opens until it ends";
+    private static final String NO_WINDOW_LEASE = "this game server holds no live lease; no window opens";
 
     /** A job's parts: { how, id, mode, process }. */
     private static String[] jobParts(String job)
@@ -4220,10 +4221,16 @@ public class gm_bridge_player extends script.base_script
      * Each step is checked, as the game's own countdown does (sui.countdownTimerSUI): when setting the page,
      * showing it, keeping its id or scheduling its end fails, the page is closed and forgotten, and the
      * answer is a failure. An open bar that cannot be closed (the player's client is not connected) is
-     * a failure too, and no new bar is drawn. No bar opens while a handback clean of the character runs (cleaning).
+     * a failure too, and no new bar is drawn. Opening requires a live lease and no character handback clean.
      */
     private boolean doTimer(obj_id self, dictionary p, String[] detail) throws InterruptedException
     {
+        String lease = gm_bridge_lib.leaseId();
+        if (lease.isEmpty())
+        {
+            detail[0] = "narrate: " + NO_WINDOW_LEASE;
+            return false;
+        }
         if (cleaning(self))
         {
             detail[0] = CLEANING;
@@ -4280,12 +4287,8 @@ public class gm_bridge_player extends script.base_script
             detail[0] = "the bar could not be opened" + closed;
             return false;
         }
-        String lease = gm_bridge_lib.leaseId();
         utils.setScriptVar(self, TIMER_LEASE, lease);
-        if (!lease.isEmpty())
-        {
-            startWindowLook(self); // bridge 10: the bar closes once its lease is not the live lease
-        }
+        startWindowLook(self); // bridge 10: the bar closes once its lease is not the live lease
         detail[0] = "timer shown page=" + pid + " seconds=" + seconds + " left=" + (seconds - elapsed) + closed;
         return true;
     }
@@ -4399,10 +4402,9 @@ public class gm_bridge_player extends script.base_script
      *   kind=ok:    a message with OK only; OK answers "yes" (bridge 8)
      * ask is the id the caller gives the question; title is up to 60 characters, text 1 to 1000.
      * seconds (1 to 3600, default 3600): the window's time. At its end gmBridgeAskEnd closes it on the
-     * client and drops its record, and no answer is written. A window opened under a lease closes the same
-     * way once that is not the live lease (gmBridgeWindowLook, within LEASE_LOOK seconds). A click is answered
-     * only before the window's end and under the lease it was opened under (gmBridgeAnswer), so a window opened
-     * without a lease never answers.
+     * client and drops its record, and no answer is written. Opening requires a live lease. The window
+     * closes the same way once that lease ends (gmBridgeWindowLook, within LEASE_LOOK seconds). A click
+     * is answered only before the window's end and under the lease it was opened under (gmBridgeAnswer).
      * action=close (with ask): closes every window of that question now, the same way; nothing is written.
      * No new window opens while a handback clean of the character runs (cleaning); action=close still does.
      */
@@ -4424,6 +4426,12 @@ public class gm_bridge_player extends script.base_script
         if (!action.isEmpty() && !action.equals("open"))
         {
             detail[0] = "action: open (the default) or close";
+            return false;
+        }
+        String lease = gm_bridge_lib.leaseId();
+        if (lease.isEmpty())
+        {
+            detail[0] = "ask: " + NO_WINDOW_LEASE;
             return false;
         }
         if (cleaning(self))
@@ -4504,7 +4512,6 @@ public class gm_bridge_player extends script.base_script
             detail[0] = "the window could not be opened";
             return false;
         }
-        String lease = gm_bridge_lib.leaseId();
         utils.setScriptVar(self, ASK + "." + pid + ".id", ask);
         utils.setScriptVar(self, ASK + "." + pid + ".kind", kind);
         utils.setScriptVar(self, ASK + "." + pid + ".lease", lease);
@@ -4524,10 +4531,7 @@ public class gm_bridge_player extends script.base_script
             detail[0] = "the window could not be given its time; closed again";
             return false;
         }
-        if (!lease.isEmpty())
-        {
-            startWindowLook(self);
-        }
+        startWindowLook(self);
         detail[0] = "asked " + ask + " (" + kind + "); the answer is an \"answer\" event";
         return true;
     }
