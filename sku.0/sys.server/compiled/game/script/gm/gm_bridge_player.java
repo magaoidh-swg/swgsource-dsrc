@@ -22,6 +22,10 @@ public class gm_bridge_player extends script.base_script
 
     private static void writeLoginEvent(obj_id self, String type) throws InterruptedException
     {
+        if (!gm_bridge_lib.leased())
+        {
+            return; // bridge 10: no observation without the service's lease on this game server
+        }
         String fields = ",\"player\":" + gm_bridge_lib.json(getPlayerName(self)) + ",\"oid\":" + gm_bridge_lib.json(gm_bridge_lib.oidString(self));
         if (type.equals("login"))
         {
@@ -48,6 +52,7 @@ public class gm_bridge_player extends script.base_script
 
     public int OnLogout(obj_id self) throws InterruptedException
     {
+        utils.removeScriptVarTree(self, INTEREST); // interests do not outlive the session
         writeLoginEvent(self, "logout");
         return SCRIPT_CONTINUE;
     }
@@ -60,7 +65,7 @@ public class gm_bridge_player extends script.base_script
     {
         String type = utils.getStringScriptVar(self, SURVEY_VAR);
         utils.removeScriptVar(self, SURVEY_VAR);
-        if (efficiencies == null || efficiencies.length == 0)
+        if (efficiencies == null || efficiencies.length == 0 || !gm_bridge_lib.leased())
         {
             return SCRIPT_CONTINUE;
         }
@@ -92,6 +97,10 @@ public class gm_bridge_player extends script.base_script
      */
     public int OnPlayerReportedChat(obj_id self, obj_id reported, String report) throws InterruptedException
     {
+        if (!gm_bridge_lib.leased())
+        {
+            return SCRIPT_CONTINUE; // bridge 10: no observation without the service's lease on this game server
+        }
         String name = isIdValid(reported) ? getPlayerName(reported) : null;
         String reason = "";
         List<String> lines = new ArrayList<>();
@@ -182,12 +191,703 @@ public class gm_bridge_player extends script.base_script
         return from.equals(who) || from.endsWith("." + who);
     }
 
+    // ---- Interests (bridge 10, swg-gamemaster#556, #558) ----
+    // The service asks this player's observer to notice one fact once: a named ground quest step completed,
+    // a group joined or formed with others present, a visible collection slot crossing a value. Kept in
+    // script variables under INTEREST on the player (in memory, gone at logout), at most INTEREST_MAX. A
+    // trigger filters locally and queues one deferred check; the check re-reads the game's own state and
+    // writes one "interest" event when it confirms the fact, then drops the interest. With no interest
+    // set, or without the lease, a trigger returns at once and nothing is written. Every trigger answers
+    // SCRIPT_CONTINUE, so the game's own handling goes on.
+
+    public static final String INTEREST = "gm_interest";
+    public static final int INTEREST_MAX = 8;
+    /** A check queued longer ago than this (seconds) was lost (a planet change): the interest is armed again. */
+    public static final int INTEREST_STALE = 30;
+    /** Seconds from the trigger to the check: a step or a slot at once, a group once its joins have come in. */
+    public static final int INTEREST_CHECK = 1;
+    public static final int GROUP_SETTLE = 5;
+    /** How near (metres, same planet) a group member must be to count as present. */
+    public static final float GROUP_NEAR = 100.0f;
+    public static final String COLLECTION_TABLE = "datatables/collection/collection.iff";
+
+    private static String interestBase(String key)
+    {
+        return INTEREST + ".i." + key;
+    }
+
+    private static String[] interestKeys(obj_id self) throws InterruptedException
+    {
+        String keys = utils.getStringScriptVar(self, INTEREST + ".keys");
+        return keys == null || keys.isEmpty() ? new String[0] : keys.split(",");
+    }
+
+    private static void setInterestKeys(obj_id self, List<String> keys) throws InterruptedException
+    {
+        if (keys.isEmpty())
+        {
+            utils.removeScriptVar(self, INTEREST + ".keys");
+        }
+        else
+        {
+            utils.setScriptVar(self, INTEREST + ".keys", String.join(",", keys));
+        }
+    }
+
+    private static void dropInterest(obj_id self, String key) throws InterruptedException
+    {
+        utils.removeScriptVarTree(self, interestBase(key));
+        List<String> keys = new ArrayList<>();
+        for (String k : interestKeys(self))
+        {
+            if (!k.equals(key))
+            {
+                keys.add(k);
+            }
+        }
+        setInterestKeys(self, keys);
+    }
+
+    /** The interests of a kind a trigger may act on: leased, not expired (those are dropped), no check queued. */
+    private static List<String> armedInterests(obj_id self, String kind) throws InterruptedException
+    {
+        List<String> out = new ArrayList<>();
+        if (!utils.hasScriptVar(self, INTEREST + ".keys"))
+        {
+            return out;
+        }
+        boolean leased = gm_bridge_lib.leased();
+        int now = getCalendarTime();
+        for (String key : interestKeys(self))
+        {
+            String base = interestBase(key);
+            if (utils.getIntScriptVar(self, base + ".until") <= now)
+            {
+                dropInterest(self, key);
+                continue;
+            }
+            int pending = utils.getIntScriptVar(self, base + ".pending");
+            if (leased && kind.equals(utils.getStringScriptVar(self, base + ".kind")) && (pending <= 0 || now - pending >= INTEREST_STALE))
+            {
+                out.add(key);
+            }
+        }
+        return out;
+    }
+
+    /** Queue the one check of an interest; it is not armed again until the check has run. */
+    private void queueInterestCheck(obj_id self, String key, int delay) throws InterruptedException
+    {
+        utils.setScriptVar(self, interestBase(key) + ".pending", getCalendarTime());
+        dictionary d = new dictionary();
+        d.put("key", key);
+        d.put("gen", utils.getIntScriptVar(self, interestBase(key) + ".gen"));
+        messageTo(self, "gmInterestCheck", d, delay, false);
+    }
+
+    /** What an interest waits for, as list and add answer it. */
+    private static String interestSubject(obj_id self, String base) throws InterruptedException
+    {
+        String kind = utils.getStringScriptVar(self, base + ".kind");
+        switch (kind == null ? "" : kind)
+        {
+            case "task":
+                return "quest=" + shortQuest(questGetQuestName(utils.getIntScriptVar(self, base + ".quest"))) + " task=" + utils.getIntScriptVar(self, base + ".task");
+            case "group":
+                String with = utils.getStringScriptVar(self, base + ".with");
+                return "with=" + (with == null || with.isEmpty() ? "any" : with);
+            default:
+                return "slot=" + utils.getStringScriptVar(self, base + ".slot") + " value=" + utils.getIntScriptVar(self, base + ".value");
+        }
+    }
+
+    /** A player's first name as the bridge's callers write it. */
+    private static String firstName(obj_id o) throws InterruptedException
+    {
+        String name = getPlayerName(o);
+        return name == null || name.isEmpty() ? "" : name.toLowerCase().split(" ")[0];
+    }
+
+    /** Whether the game shows a collection row (the slot, its collection, page or book) to players. */
+    private static boolean collectionRowShown(String column, String name) throws InterruptedException
+    {
+        int row = name == null || name.isEmpty() ? -1 : dataTableSearchColumnForString(name, column, COLLECTION_TABLE);
+        return row < 0 || dataTableGetInt(COLLECTION_TABLE, row, "hidden") == 0;
+    }
+
+    /**
+     * interest: action add, list or clear.
+     *   add:   key ([A-Za-z0-9_-]{1,40}; the same key again replaces it), run (the story run and revision,
+     *          [A-Za-z0-9_.:-]{1,60}), ttl (60 to 86400 s), kind and its subject:
+     *          task:       quest (a ground quest), task (its step: 0 to 15, or the step's TASK_NAME)
+     *          group:      with (optional: a character who must be in the group and present)
+     *          collection: slot (a slot the game shows and tells scripts about), value (optional: the
+     *                      slot's maximum, 1 for a bit slot); refused when the slot is already there
+     *   list:  every interest kept, expired ones dropped first
+     *   clear: key, or every interest without one
+     */
+    private boolean doInterest(obj_id self, dictionary p, String[] detail) throws InterruptedException
+    {
+        String action = gm_bridge_lib.str(p, "action");
+        int now = getCalendarTime();
+        if (action.equals("list"))
+        {
+            armedInterests(self, ""); // drops the expired
+            String[] keys = interestKeys(self);
+            StringBuilder sb = new StringBuilder("interests: " + keys.length + " of " + INTEREST_MAX);
+            for (String key : keys)
+            {
+                String base = interestBase(key);
+                int pending = utils.getIntScriptVar(self, base + ".pending");
+                sb.append('\n').append(key).append(' ').append(utils.getStringScriptVar(self, base + ".kind")).append(' ').append(interestSubject(self, base))
+                        .append(" run=").append(utils.getStringScriptVar(self, base + ".run"))
+                        .append(" left=").append(utils.getIntScriptVar(self, base + ".until") - now)
+                        .append(" pending=").append(pending > 0 && now - pending < INTEREST_STALE ? "1" : "0");
+            }
+            detail[0] = sb.toString();
+            return true;
+        }
+        String key = gm_bridge_lib.str(p, "key");
+        if (action.equals("clear"))
+        {
+            if (!key.isEmpty() && !key.matches("[A-Za-z0-9_-]{1,40}"))
+            {
+                detail[0] = "key: [A-Za-z0-9_-]{1,40}, or leave it out for all";
+                return false;
+            }
+            int cleared = 0;
+            for (String k : interestKeys(self))
+            {
+                if (key.isEmpty() || k.equals(key))
+                {
+                    dropInterest(self, k);
+                    ++cleared;
+                }
+            }
+            detail[0] = "cleared " + cleared;
+            return true;
+        }
+        if (!action.equals("add"))
+        {
+            detail[0] = "action: add, list or clear";
+            return false;
+        }
+        if (!key.matches("[A-Za-z0-9_-]{1,40}"))
+        {
+            detail[0] = "key: [A-Za-z0-9_-]{1,40}";
+            return false;
+        }
+        String run = gm_bridge_lib.str(p, "run");
+        if (!run.matches("[A-Za-z0-9_.:-]{1,60}"))
+        {
+            detail[0] = "run: [A-Za-z0-9_.:-]{1,60} (the story run and its revision)";
+            return false;
+        }
+        String ttlText = gm_bridge_lib.str(p, "ttl");
+        int ttl = ttlText.matches("[0-9]{1,5}") ? Integer.parseInt(ttlText) : -1;
+        if (ttl < 60 || ttl > 86400)
+        {
+            detail[0] = "ttl: 60 to 86400 seconds";
+            return false;
+        }
+        if (!gm_bridge_lib.leased())
+        {
+            detail[0] = gm_bridge_lib.NOT_LEASED + "; no interest kept";
+            return false;
+        }
+        armedInterests(self, ""); // drops the expired first, so they never fill the eight
+        List<String> keys = new ArrayList<>();
+        for (String k : interestKeys(self))
+        {
+            if (!k.equals(key))
+            {
+                keys.add(k);
+            }
+        }
+        if (keys.size() >= INTEREST_MAX)
+        {
+            detail[0] = "full: " + INTEREST_MAX + " interests on this character (clear one first)";
+            return false;
+        }
+        String kind = gm_bridge_lib.str(p, "kind");
+        int questId = 0;
+        int task = 0;
+        String with = "";
+        String slot = "";
+        int value = 0;
+        String baseline;
+        switch (kind)
+        {
+            case "task":
+            {
+                String quest = gm_bridge_lib.str(p, "quest");
+                questId = quest.matches("[A-Za-z0-9_/]{1,100}") ? groundquests.getQuestIdFromString(quest) : 0;
+                if (questId == 0)
+                {
+                    detail[0] = "quest: unknown quest '" + quest + "'";
+                    return false;
+                }
+                int steps = Math.min(16, dataTableGetNumRows("datatables/questtask/" + questGetQuestName(questId) + ".iff"));
+                String step = gm_bridge_lib.str(p, "task");
+                task = step.matches("[0-9]{1,2}") ? Integer.parseInt(step) : step.matches("[A-Za-z0-9_]{1,64}") ? groundquests.getTaskId(questId, step) : -1;
+                if (task < 0 || task >= steps)
+                {
+                    detail[0] = "task: a step of " + shortQuest(questGetQuestName(questId)) + " (0 to " + (steps - 1) + ", or its TASK_NAME)";
+                    return false;
+                }
+                boolean active = questIsQuestActive(questId, self);
+                baseline = "quest=" + (active ? "active" : questIsQuestComplete(questId, self) ? "complete" : "none")
+                        + " task=" + (!active ? "none" : questIsTaskComplete(questId, task, self) ? "complete" : questIsTaskActive(questId, task, self) ? "active" : "none");
+                break;
+            }
+            case "group":
+            {
+                with = gm_bridge_lib.str(p, "with").toLowerCase();
+                if (!with.isEmpty() && (!with.matches("[a-z'-]{2,40}") || !isIdValid(getPlayerIdFromFirstName(with)) || with.equals(firstName(self))))
+                {
+                    detail[0] = "with: another character's first name, or leave it out";
+                    return false;
+                }
+                baseline = isIdValid(getGroupObject(self)) ? "grouped" : "alone";
+                break;
+            }
+            case "collection":
+            {
+                slot = gm_bridge_lib.str(p, "slot");
+                int row = slot.matches("[a-z0-9_]{1,100}") ? dataTableSearchColumnForString(slot, "slotName", COLLECTION_TABLE) : -1;
+                if (row < 0)
+                {
+                    detail[0] = "slot: not a collection slot";
+                    return false;
+                }
+                String[] info = getCollectionSlotInfo(slot);
+                if (!collectionRowShown("slotName", slot) || info == null || info.length < 3 || !collectionRowShown("collectionName", info[COLLECTION_INFO_INDEX_COLLECTION])
+                        || !collectionRowShown("pageName", info[COLLECTION_INFO_INDEX_PAGE]) || !collectionRowShown("bookName", info[COLLECTION_INFO_INDEX_BOOK]))
+                {
+                    detail[0] = "slot: " + slot + " is hidden from players";
+                    return false;
+                }
+                String[] categories = getCollectionSlotCategoryInfo(slot);
+                if (categories != null && java.util.Arrays.asList(categories).contains("noScriptNotifyOnModify"))
+                {
+                    detail[0] = "slot: the game does not tell scripts about " + slot + " (noScriptNotifyOnModify)";
+                    return false;
+                }
+                boolean counter = dataTableGetInt(COLLECTION_TABLE, row, "endSlotId") > 0; // as CollectionsDataTable reads a counter slot
+                int max = counter ? dataTableGetInt(COLLECTION_TABLE, row, "maxSlotValue") : 1;
+                String valueText = gm_bridge_lib.str(p, "value");
+                int top = !counter ? 1 : max > 1 ? max : 1000000;
+                value = valueText.isEmpty() ? (counter && max <= 1 ? -1 : top) : valueText.matches("[0-9]{1,7}") ? Integer.parseInt(valueText) : -1;
+                if (value < 1 || value > top)
+                {
+                    detail[0] = "value: 1 to " + top + " for " + slot;
+                    return false;
+                }
+                long current = getCollectionSlotValue(self, slot);
+                if (current >= value)
+                {
+                    detail[0] = "slot " + slot + " is already at " + current + " (value " + value + "): nothing to cross";
+                    return false;
+                }
+                baseline = "current=" + current;
+                break;
+            }
+            default:
+                detail[0] = "kind: task, group or collection";
+                return false;
+        }
+        String base = interestBase(key);
+        utils.removeScriptVarTree(self, base);
+        int gen = utils.getIntScriptVar(self, INTEREST + ".gen") + 1;
+        utils.setScriptVar(self, INTEREST + ".gen", gen);
+        utils.setScriptVar(self, base + ".gen", gen);
+        utils.setScriptVar(self, base + ".kind", kind);
+        utils.setScriptVar(self, base + ".run", run);
+        utils.setScriptVar(self, base + ".until", now + ttl);
+        if (kind.equals("task"))
+        {
+            utils.setScriptVar(self, base + ".quest", questId);
+            utils.setScriptVar(self, base + ".task", task);
+        }
+        else if (kind.equals("group"))
+        {
+            utils.setScriptVar(self, base + ".with", with);
+        }
+        else
+        {
+            utils.setScriptVar(self, base + ".slot", slot);
+            utils.setScriptVar(self, base + ".value", value);
+        }
+        keys.add(key);
+        setInterestKeys(self, keys);
+        detail[0] = "interest " + key + " added kind=" + kind + " " + interestSubject(self, base) + " run=" + run + " ttl=" + ttl
+                + " baseline=" + baseline + " (" + keys.size() + " of " + INTEREST_MAX + ")";
+        return true;
+    }
+
+    /** The engine tells every script on the player after a ground quest step completed (PlayerObject::questCompleteQuestTask). */
+    public int OnSomeTaskCompleted(obj_id self, int questCrc, int taskId) throws InterruptedException
+    {
+        try
+        {
+            for (String key : armedInterests(self, "task"))
+            {
+                String base = interestBase(key);
+                if (utils.getIntScriptVar(self, base + ".quest") == questCrc && utils.getIntScriptVar(self, base + ".task") == taskId)
+                {
+                    queueInterestCheck(self, key, INTEREST_CHECK);
+                }
+            }
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            System.err.println("gm.gm_bridge_player OnSomeTaskCompleted: " + t);
+        }
+        return SCRIPT_CONTINUE;
+    }
+
+    public int OnAddedToGroup(obj_id self, obj_id groupId) throws InterruptedException
+    {
+        noticeGroup(self);
+        return SCRIPT_CONTINUE;
+    }
+
+    public int OnGroupFormed(obj_id self, obj_id groupId) throws InterruptedException
+    {
+        noticeGroup(self);
+        return SCRIPT_CONTINUE;
+    }
+
+    /**
+     * Fired on every member, past and present, when the group's members change (GroupUpdateObserver): the
+     * only trigger a member already in the group gets when someone else joins. Signature as the engine's
+     * table has it (ScriptFunctionTable: "OO[O[O[").
+     */
+    public int OnGroupMembersChanged(obj_id self, obj_id groupId, obj_id[] groupMembers, obj_id[] addedMembers, obj_id[] removedMembers) throws InterruptedException
+    {
+        if (addedMembers != null && addedMembers.length > 0)
+        {
+            noticeGroup(self);
+        }
+        return SCRIPT_CONTINUE;
+    }
+
+    /** A join, a formed group and a member added are one notice: the check, queued once, reads the group as it is then. */
+    private void noticeGroup(obj_id self) throws InterruptedException
+    {
+        try
+        {
+            for (String key : armedInterests(self, "group"))
+            {
+                queueInterestCheck(self, key, GROUP_SETTLE);
+            }
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            System.err.println("gm.gm_bridge_player group notice: " + t);
+        }
+    }
+
+    public int OnCollectionSlotModified(obj_id self, String bookName, String pageName, String collectionName, String slotName, boolean isCounterTypeSlot, int previousValue, int currentValue, int maxSlotValue, boolean slotCompleted) throws InterruptedException
+    {
+        try
+        {
+            for (String key : armedInterests(self, "collection"))
+            {
+                String base = interestBase(key);
+                int value = utils.getIntScriptVar(self, base + ".value");
+                // a rise across the value; a reset (down) is not one
+                if (slotName != null && slotName.equals(utils.getStringScriptVar(self, base + ".slot")) && previousValue < value && currentValue >= value)
+                {
+                    queueInterestCheck(self, key, INTEREST_CHECK);
+                }
+            }
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            System.err.println("gm.gm_bridge_player OnCollectionSlotModified: " + t);
+        }
+        return SCRIPT_CONTINUE;
+    }
+
+    /** The one check of an interest: the game's state read again; one "interest" event when it confirms the fact. */
+    public int gmInterestCheck(obj_id self, dictionary params) throws InterruptedException
+    {
+        String key = params.getString("key");
+        String base = key == null ? null : interestBase(key);
+        if (base == null || !utils.hasScriptVar(self, base + ".kind") || utils.getIntScriptVar(self, base + ".gen") != params.getInt("gen"))
+        {
+            return SCRIPT_CONTINUE; // cleared, replaced or dropped since
+        }
+        utils.removeScriptVar(self, base + ".pending");
+        if (utils.getIntScriptVar(self, base + ".until") <= getCalendarTime())
+        {
+            dropInterest(self, key);
+            return SCRIPT_CONTINUE;
+        }
+        if (!gm_bridge_lib.leased() || !gm_bridge_lib.present(self, true))
+        {
+            return SCRIPT_CONTINUE; // nothing now; the interest waits for its next trigger
+        }
+        String kind = utils.getStringScriptVar(self, base + ".kind");
+        String fields;
+        try
+        {
+            fields = kind.equals("task") ? confirmTask(self, base) : kind.equals("group") ? confirmGroup(self, base) : confirmCollection(self, base);
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            System.err.println("gm.gm_bridge_player gmInterestCheck: " + t);
+            return SCRIPT_CONTINUE;
+        }
+        if (fields == null)
+        {
+            return SCRIPT_CONTINUE; // not so: the interest stays armed
+        }
+        String run = utils.getStringScriptVar(self, base + ".run");
+        if (!gm_bridge_lib.writeEvent("interest", ",\"player\":" + gm_bridge_lib.json(getPlayerName(self)) + ",\"oid\":" + gm_bridge_lib.json(gm_bridge_lib.oidString(self))
+                + ",\"key\":" + gm_bridge_lib.json(key) + ",\"run\":" + gm_bridge_lib.json(run) + ",\"kind\":" + gm_bridge_lib.json(kind) + fields))
+        {
+            queueInterestCheck(self, key, INTEREST_STALE); // not written: kept, and checked again
+            return SCRIPT_CONTINUE;
+        }
+        dropInterest(self, key); // consumed only once its event is written
+        return SCRIPT_CONTINUE;
+    }
+
+    /**
+     * The step completed (the engine triggers only after it marked it so). What the quest did after it:
+     * task_complete (the quest goes on), quest_complete, or quest_cleared (gone: a quest the step clears).
+     * An active quest whose step is no longer complete is not confirmed.
+     */
+    private static String confirmTask(obj_id self, String base) throws InterruptedException
+    {
+        int questId = utils.getIntScriptVar(self, base + ".quest");
+        int task = utils.getIntScriptVar(self, base + ".task");
+        String state;
+        if (questIsQuestActive(questId, self))
+        {
+            state = questIsTaskComplete(questId, task, self) ? "task_complete" : null;
+        }
+        else
+        {
+            state = questIsQuestComplete(questId, self) ? "quest_complete" : "quest_cleared";
+        }
+        return state == null ? null : ",\"quest\":" + gm_bridge_lib.json(shortQuest(questGetQuestName(questId))) + ",\"task\":" + task + ",\"state\":" + gm_bridge_lib.json(state);
+    }
+
+    /** In a group now, with another member present (and the one named, when one is): who is present. */
+    private static String confirmGroup(obj_id self, String base) throws InterruptedException
+    {
+        obj_id group = getGroupObject(self);
+        if (!isIdValid(group))
+        {
+            return null; // left before it was confirmed
+        }
+        String with = utils.getStringScriptVar(self, base + ".with");
+        boolean found = with == null || with.isEmpty();
+        obj_id[] members = getGroupMemberIds(group);
+        StringBuilder names = new StringBuilder();
+        StringBuilder oids = new StringBuilder();
+        int present = 0;
+        for (obj_id m : members == null ? new obj_id[0] : members)
+        {
+            if (!gm_bridge_lib.present(m, false) || m.equals(self))
+            {
+                continue; // only another player, connected and in the world
+            }
+            float d = getDistance(self, m);
+            if (d < 0.0f || d > GROUP_NEAR || present >= 8)
+            {
+                continue;
+            }
+            String first = firstName(m);
+            found = found || first.equals(with);
+            names.append(present == 0 ? "" : ",").append(gm_bridge_lib.json(first));
+            oids.append(present == 0 ? "" : ",").append(gm_bridge_lib.json(gm_bridge_lib.oidString(m)));
+            ++present;
+        }
+        if (present == 0 || !found)
+        {
+            return null;
+        }
+        return ",\"group\":" + gm_bridge_lib.json(gm_bridge_lib.oidString(group)) + ",\"leader\":" + gm_bridge_lib.json(gm_bridge_lib.oidString(getGroupLeaderId(group)))
+                + ",\"with\":[" + names + "],\"with_oids\":[" + oids + "],\"members\":" + (members == null ? 0 : members.length);
+    }
+
+    /** The slot is at the value or above now. */
+    private static String confirmCollection(obj_id self, String base) throws InterruptedException
+    {
+        String slot = utils.getStringScriptVar(self, base + ".slot");
+        int value = utils.getIntScriptVar(self, base + ".value");
+        long current = getCollectionSlotValue(self, slot);
+        if (current < value)
+        {
+            return null;
+        }
+        String[] info = getCollectionSlotInfo(slot);
+        String collection = info != null && info.length > COLLECTION_INFO_INDEX_COLLECTION ? info[COLLECTION_INFO_INDEX_COLLECTION] : "";
+        return ",\"slot\":" + gm_bridge_lib.json(slot) + ",\"collection\":" + gm_bridge_lib.json(collection) + ",\"value\":" + value + ",\"current\":" + current;
+    }
+
+    /** Bridge 10: whether each of these params is absent or a whole number; else the refusal "<key>: a whole number". */
+    private static boolean wholeNumbers(dictionary p, String[] detail, String... keys)
+    {
+        for (String key : keys)
+        {
+            if (!gm_bridge_lib.wholeOrAbsent(p, key))
+            {
+                detail[0] = key + ": a whole number";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** effect at the player (bridge 10): an immediate effect of the game's storyteller table, for the players near them. */
+    private static boolean doEffect(obj_id self, dictionary p, String[] detail) throws InterruptedException
+    {
+        String name = gm_bridge_lib.str(p, "name");
+        String[] file = new String[1];
+        String why = gm_bridge_lib.effectFile(name, file);
+        if (why != null)
+        {
+            detail[0] = why;
+            return false;
+        }
+        if (!wholeNumbers(p, detail, "range"))
+        {
+            return false;
+        }
+        int range = gm_bridge_lib.num(p, "range", gm_bridge_lib.EFFECT_RANGE, gm_bridge_lib.EFFECT_RANGE_MIN, gm_bridge_lib.EFFECT_RANGE_MAX);
+        location at = getLocation(self);
+        int players = gm_bridge_lib.playEffect(file[0], at, range);
+        detail[0] = "played " + name + " (" + file[0] + ") at " + (int)at.x + " " + (int)at.z + " on " + getCurrentSceneName() + " for " + players + " player(s) within " + range + " m";
+        return true;
+    }
+
+    /** The roots of the objvars the bridge's scripts write on objects. */
+    private static final String[] HANDBACK_OBJVARS = { "gm_chronicle", "gm_prop", "gm_world", "gm_world_keeper", "gm_actor" };
+    /** At most this many objects of the inventory and the datapad are looked at in one call. */
+    public static final int HANDBACK_MAX = 1000;
+    /** At most this many characters of items in one answer; the rest is the next page (from). */
+    public static final int HANDBACK_CHARS = 2000;
+
+    /** The bridge's scripts on an object, "+"-separated, or "none". */
+    private static String bridgeScripts(obj_id o) throws InterruptedException
+    {
+        List<String> ours = new ArrayList<>();
+        String[] scripts = getScriptList(o);
+        for (String s : scripts == null ? new String[0] : scripts)
+        {
+            String name = s == null ? "" : s.startsWith("script.") ? s.substring(7) : s;
+            if (name.startsWith("gm.gm_"))
+            {
+                ours.add(name);
+            }
+        }
+        return ours.isEmpty() ? "none" : String.join("+", ours);
+    }
+
+    /** The bridge's objvar roots on an object, "+"-separated, or "none". */
+    private static String bridgeObjVars(obj_id o) throws InterruptedException
+    {
+        List<String> ours = new ArrayList<>();
+        for (String root : HANDBACK_OBJVARS)
+        {
+            if (hasObjVar(o, root))
+            {
+                ours.add(root);
+            }
+        }
+        return ours.isEmpty() ? "none" : String.join("+", ours);
+    }
+
+    /**
+     * handback (bridge 10): what the bridge left on this character that the game saves with it and that
+     * would outlive the bridge's removal. Read only. The bridge's scripts on the character, the objvar
+     * "invulnerable" (act invulnerable; the game's own GM command sets the same), and every object of the
+     * inventory and the datapad (looked into to the bottom) carrying a script or an objvar root of the
+     * bridge: a Chronicle holocron and its watcher, for one. In pages: from (default 0) is the first object
+     * looked at, in the order inventory then datapad; a call looks at most at HANDBACK_MAX objects and
+     * lists at most HANDBACK_CHARS characters of items, and ends "from=<from> looked=<n> more=<0|1>"; with
+     * more=1 the next page is from=<from + n>.
+     */
+    private static boolean doHandback(obj_id self, dictionary p, String[] detail) throws InterruptedException
+    {
+        if (!wholeNumbers(p, detail, "from"))
+        {
+            return false;
+        }
+        int from = gm_bridge_lib.num(p, "from", 0, 0, 1000000);
+        StringBuilder sb = new StringBuilder("handback ").append(getPlayerName(self)).append(": scripts=").append(bridgeScripts(self))
+                .append(" objvars=").append(hasObjVar(self, "invulnerable") ? "invulnerable" : "none");
+        List<obj_id> all = new ArrayList<>();
+        for (obj_id container : new obj_id[] { utils.getInventoryContainer(self), utils.getPlayerDatapad(self) })
+        {
+            obj_id[] inside = isIdValid(container) ? utils.getContents(container, true) : null;
+            all.addAll(java.util.Arrays.asList(inside == null ? new obj_id[0] : inside));
+        }
+        StringBuilder items = new StringBuilder();
+        int looked = 0;
+        for (int i = from; i < all.size() && looked < HANDBACK_MAX; ++i)
+        {
+            obj_id o = all.get(i);
+            String entry = null;
+            if (isIdValid(o))
+            {
+                String scripts = bridgeScripts(o);
+                String objvars = bridgeObjVars(o);
+                if (!scripts.equals("none") || !objvars.equals("none"))
+                {
+                    entry = gm_bridge_lib.oidString(o) + "(scripts=" + scripts + " objvars=" + objvars + ")";
+                }
+            }
+            if (entry != null && items.length() + entry.length() + 1 > HANDBACK_CHARS)
+            {
+                break; // it is the first of the next page
+            }
+            ++looked;
+            if (entry != null)
+            {
+                items.append(items.length() == 0 ? "" : ",").append(entry);
+            }
+        }
+        sb.append(" items=").append(items.length() == 0 ? "none" : items.toString()).append(" from=").append(from)
+                .append(" looked=").append(looked).append(" more=").append(from + looked < all.size() ? "1" : "0");
+        detail[0] = sb.toString();
+        return true;
+    }
+
     public int gmBridgeDo(obj_id self, dictionary p) throws InterruptedException
     {
         String id = p.getString("id");
         String verb = gm_bridge_lib.str(p, "verb");
         String[] detail = new String[1];
         List<String> objects = new ArrayList<>();
+        boolean hasObjects = verb.equals("grant") || verb.equals("spawn") || verb.equals("scene") || verb.equals("chronicle") || verb.equals("prop") || verb.equals("waypoint");
+        if (!gm_bridge_lib.present(self, true))
+        {
+            // bridge 10: the player is checked again as the verb runs, not only when the console handed it over
+            gm_bridge_lib.writeResult(id, false, getPlayerName(self), "player offline: not connected and in the world when the verb ran; nothing done", hasObjects ? objects : null);
+            return SCRIPT_CONTINUE;
+        }
         boolean ok;
         try
         {
@@ -267,6 +967,15 @@ public class gm_bridge_player extends script.base_script
                 case "eval":
                     ok = gm_bridge_lib.runEval(gm_bridge_lib.str(p, "class"), self, p, detail);
                     break;
+                case "interest":
+                    ok = doInterest(self, p, detail);
+                    break;
+                case "effect":
+                    ok = doEffect(self, p, detail);
+                    break;
+                case "handback":
+                    ok = doHandback(self, p, detail);
+                    break;
                 default:
                     ok = false;
                     detail[0] = "unknown verb " + verb;
@@ -281,7 +990,6 @@ public class gm_bridge_player extends script.base_script
             ok = false;
             detail[0] = "exception: " + t;
         }
-        boolean hasObjects = verb.equals("grant") || verb.equals("spawn") || verb.equals("scene") || verb.equals("chronicle") || verb.equals("prop") || verb.equals("waypoint");
         gm_bridge_lib.writeResult(id, ok, getPlayerName(self), detail[0], hasObjects ? objects : null);
         return SCRIPT_CONTINUE;
     }
@@ -1059,9 +1767,18 @@ public class gm_bridge_player extends script.base_script
     private boolean doSpawn(obj_id self, dictionary p, String[] detail, List<String> objects) throws InterruptedException
     {
         String mobile = gm_bridge_lib.str(p, "mobile");
+        if (!wholeNumbers(p, detail, "count", "radius", "level"))
+        {
+            return false;
+        }
         int count = gm_bridge_lib.num(p, "count", 1, 1, 20);
         int radius = gm_bridge_lib.num(p, "radius", 15, 0, 100);
         int level = gm_bridge_lib.num(p, "level", -1, 1, 90);
+        if (!gm_bridge_lib.leased())
+        {
+            detail[0] = gm_bridge_lib.NOT_LEASED + "; nothing placed";
+            return false;
+        }
         location here = getLocation(self);
         boolean indoors = isIdValid(here.cell);
         for (int i = 0; i < count; ++i)
@@ -1075,6 +1792,13 @@ public class gm_bridge_player extends script.base_script
             if (!isIdValid(mob))
             {
                 break;
+            }
+            String why = gm_bridge_lib.leasePlaced(mob, null);
+            if (why != null)
+            {
+                destroyObject(mob);
+                detail[0] = "spawned " + mobile + " x" + objects.size() + " of " + count + ": " + why;
+                return !objects.isEmpty();
             }
             objects.add(gm_bridge_lib.oidString(mob));
         }
@@ -1111,6 +1835,18 @@ public class gm_bridge_player extends script.base_script
             detail[0] = "scripts: keep, or leave it out";
             return false;
         }
+        // bridge 10: every number is checked before anything is created
+        if (!wholeNumbers(p, detail, "x", "z", "minutes", "task"))
+        {
+            return false;
+        }
+        int minutes = gm_bridge_lib.num(p, "minutes", 60, 1, 720);
+        int task = gm_bridge_lib.num(p, "task", 1, 1, pgc_quests.PGC_QUEST_MAX_NUM_TASKS);
+        if (!gm_bridge_lib.leased())
+        {
+            detail[0] = gm_bridge_lib.NOT_LEASED + "; nothing placed";
+            return false;
+        }
         location at = getLocation(self);
         if (!gm_bridge_lib.str(p, "x").isEmpty() && !gm_bridge_lib.str(p, "z").isEmpty())
         {
@@ -1137,13 +1873,24 @@ public class gm_bridge_player extends script.base_script
         setName(made, name);
         setObjVar(made, gm_prop.VAR + ".player", getPlayerName(self));
         setObjVar(made, gm_prop.VAR + ".text", text);
-        setObjVar(made, gm_prop.VAR + ".minutes", gm_bridge_lib.num(p, "minutes", 60, 1, 720));
+        setObjVar(made, gm_prop.VAR + ".minutes", minutes);
         if (!chronicle.isEmpty())
         {
             setObjVar(made, gm_prop.VAR + ".chronicle", chronicle);
-            setObjVar(made, gm_prop.VAR + ".task", gm_bridge_lib.num(p, "task", 1, 1, pgc_quests.PGC_QUEST_MAX_NUM_TASKS));
+            setObjVar(made, gm_prop.VAR + ".task", task);
         }
-        attachScript(made, "gm.gm_prop");
+        // it goes with the lease it was placed under; one the game saves, or one not set up, is destroyed again
+        String why = gm_bridge_lib.leasePlaced(made, null);
+        if (why == null && attachScript(made, "gm.gm_prop") != SCRIPT_CONTINUE)
+        {
+            why = "gm.gm_prop could not be attached";
+        }
+        if (why != null)
+        {
+            destroyObject(made);
+            detail[0] = why + "; nothing placed";
+            return false;
+        }
         objects.add(gm_bridge_lib.oidString(made));
         detail[0] = "placed \"" + name + "\" at " + (int)at.x + " " + (int)at.z + " on " + at.area + " for " + getPlayerName(self)
                 + (chronicle.isEmpty() ? "" : "; using it completes task " + getIntObjVar(made, gm_prop.VAR + ".task") + " of chronicle " + chronicle);
@@ -1166,6 +1913,10 @@ public class gm_bridge_player extends script.base_script
             detail[0] = "name: up to 40 characters";
             return false;
         }
+        if (!wholeNumbers(p, detail, "count", "radius", "level", "minutes"))
+        {
+            return false;
+        }
         int count = gm_bridge_lib.num(p, "count", 1, 1, 6);
         int radius = gm_bridge_lib.num(p, "radius", 6, 0, 60);
         // no level given: the player's own, so a fight is a fair one
@@ -1176,6 +1927,11 @@ public class gm_bridge_player extends script.base_script
         if (!toughness.isEmpty() && !toughness.matches("normal|elite|boss"))
         {
             detail[0] = "toughness: normal, elite or boss";
+            return false;
+        }
+        if (!gm_bridge_lib.leased())
+        {
+            detail[0] = gm_bridge_lib.NOT_LEASED + "; nothing placed";
             return false;
         }
         location here = getLocation(self);
@@ -1191,6 +1947,13 @@ public class gm_bridge_player extends script.base_script
             if (!isIdValid(mob))
             {
                 break;
+            }
+            String why = gm_bridge_lib.leasePlaced(mob, null);
+            if (why != null)
+            {
+                destroyObject(mob);
+                detail[0] = "scene " + scene + ": " + mobile + " x" + objects.size() + " of " + count + ": " + why;
+                return !objects.isEmpty();
             }
             setObjVar(mob, gm_actor.VAR + ".scene", scene);
             if (toughness.equals("elite") || toughness.equals("boss"))
@@ -2147,6 +2910,13 @@ public class gm_bridge_player extends script.base_script
         List<String> objects = new ArrayList<>();
         String detail;
         boolean ok = false;
+        if (!gm_bridge_lib.present(self, true))
+        {
+            // bridge 10: checked again here; nothing is activated for a player who is no longer in the world
+            utils.removeScriptVarTree(self, CHRONICLE);
+            gm_bridge_lib.writeResult(id, false, getPlayerName(self), "player offline: not connected and in the world when the chronicle was to be activated; not activated", objects);
+            return SCRIPT_CONTINUE;
+        }
         try
         {
             obj_id[] before = utils.getObjIdArrayScriptVar(self, CHRONICLE + ".before");

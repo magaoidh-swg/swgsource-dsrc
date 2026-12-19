@@ -25,6 +25,10 @@ public class gm_actor extends script.base_script
 
     private static void event(obj_id self, String kind, obj_id who, String text) throws InterruptedException
     {
+        if (!gm_bridge_lib.leased())
+        {
+            return; // bridge 10: without the service's lease the actor reports nothing (gm.gm_lease removes it)
+        }
         StringBuilder sb = new StringBuilder(",\"scene\":").append(gm_bridge_lib.json(getStringObjVar(self, VAR + ".scene")));
         sb.append(",\"actor\":").append(gm_bridge_lib.json(gm_bridge_lib.oidString(self)));
         sb.append(",\"kind\":").append(gm_bridge_lib.json(kind));
@@ -93,33 +97,124 @@ public class gm_actor extends script.base_script
         return utils.hasScriptVar(self, VAR + ".born") && getGameTime() - utils.getIntScriptVar(self, VAR + ".born") < SETTLE;
     }
 
-    /** One event per threshold: the first hit, half health, a quarter. A killing blow runs no reaction. */
+    /**
+     * One event per threshold: the first hit, half health, a quarter. A killing blow runs no reaction.
+     * Bridge 10: that a threshold was reported and that its reaction ran are kept apart: a reaction held
+     * for one character waits, at every later hit, until that character's hit runs it, once.
+     */
     public int OnCreatureDamaged(obj_id self, obj_id attacker, obj_id weapon, int[] damage) throws InterruptedException
     {
+        keepHold(self);
         int max = getMaxHealth(self);
         int pct = max > 0 ? getHealth(self) * 100 / max : 100;
         int stage = pct <= 25 ? 3 : pct <= 50 ? 2 : 1;
         int seen = utils.hasScriptVar(self, VAR + ".stage") ? utils.getIntScriptVar(self, VAR + ".stage") : 0;
-        if (stage <= seen)
-        {
-            return SCRIPT_CONTINUE;
-        }
-        utils.setScriptVar(self, VAR + ".stage", stage);
-        int total = 0;
-        for (int d : damage == null ? new int[0] : damage)
-        {
-            total += d;
-        }
         boolean lethal = getHealth(self) <= 0;
-        String numbers = "damage=" + total + " health=" + getHealth(self) + "/" + max + (lethal ? " lethal" : "");
         String[] kinds = { "attacked", "half", "low" };
-        for (int s = seen + 1; s <= stage; ++s)
+        if (stage > seen)
         {
-            event(self, kinds[s - 1], attacker, numbers);
-            if (!lethal)
+            utils.setScriptVar(self, VAR + ".stage", stage);
+            int total = 0;
+            for (int d : damage == null ? new int[0] : damage)
             {
-                react(self, kinds[s - 1], attacker);
+                total += d;
             }
+            String numbers = "damage=" + total + " health=" + getHealth(self) + "/" + max + (lethal ? " lethal" : "");
+            for (int s = seen + 1; s <= stage; ++s)
+            {
+                event(self, kinds[s - 1], attacker, numbers);
+            }
+        }
+        for (int s = 1; s <= stage && !lethal; ++s)
+        {
+            if (!utils.hasScriptVar(self, VAR + ".ran." + kinds[s - 1]) && react(self, kinds[s - 1], attacker))
+            {
+                utils.setScriptVar(self, VAR + ".ran." + kinds[s - 1], 1);
+            }
+        }
+        return SCRIPT_CONTINUE;
+    }
+
+    /** How far a target or the character of a reaction may be from the actor (metres). */
+    public static final float REACH = 200.0f;
+    /** Seconds between two looks of a held attack at the actor's hate list. */
+    public static final int HOLD_LOOK = 2;
+
+    /** Whether the actor may act on who now: a player, connected, in the world, on the actor's scene, within REACH. */
+    private static boolean reachable(obj_id self, obj_id who) throws InterruptedException
+    {
+        if (!gm_bridge_lib.present(who, false))
+        {
+            return false;
+        }
+        location there = getLocation(who);
+        location here = getLocation(self);
+        float d = getDistance(self, who);
+        return there != null && here != null && here.area != null && here.area.equals(there.area) && d >= 0.0f && d <= REACH;
+    }
+
+    /**
+     * A held attack (bridge 10): the actor attacks the one character its reaction named and no one else for
+     * as long as the fight lasts. Every hit and every HOLD_LOOK seconds, anyone else is taken off its hate
+     * list; once the character is out of reach or the actor is out of combat, the hold ends, and when the
+     * character went out of reach the actor stands down (as calm) and writes a "held" event.
+     */
+    private static void startHold(obj_id self, obj_id who) throws InterruptedException
+    {
+        utils.setScriptVar(self, VAR + ".hold", who);
+        utils.setScriptVar(self, VAR + ".holds", utils.getIntScriptVar(self, VAR + ".holds") + 1);
+        dictionary d = new dictionary();
+        d.put("n", utils.getIntScriptVar(self, VAR + ".holds"));
+        messageTo(self, "gmActorHold", d, HOLD_LOOK, false);
+    }
+
+    private static void endHold(obj_id self) throws InterruptedException
+    {
+        utils.removeScriptVar(self, VAR + ".hold");
+    }
+
+    /** Keep a held attack on its character; false once the hold has ended. */
+    private static boolean keepHold(obj_id self) throws InterruptedException
+    {
+        if (!utils.hasScriptVar(self, VAR + ".hold"))
+        {
+            return false;
+        }
+        obj_id who = utils.getObjIdScriptVar(self, VAR + ".hold");
+        if (!reachable(self, who))
+        {
+            endHold(self);
+            stopCombat(self);
+            clearHateList(self);
+            setInvulnerable(self, true);
+            event(self, "held", who, "attack: the character is out of reach; the actor stood down");
+            return false;
+        }
+        obj_id[] hated = getHateList(self);
+        for (obj_id h : hated == null ? new obj_id[0] : hated)
+        {
+            if (isIdValid(h) && !h.equals(who))
+            {
+                removeHateTarget(self, h);
+            }
+        }
+        if (!ai_lib.isInCombat(self) && !isOnHateList(self, who))
+        {
+            endHold(self); // the fight is over
+            return false;
+        }
+        if (isOnHateList(self, who))
+        {
+            forceHateTarget(self, who);
+        }
+        return true;
+    }
+
+    public int gmActorHold(obj_id self, dictionary params) throws InterruptedException
+    {
+        if (params.getInt("n") == utils.getIntScriptVar(self, VAR + ".holds") && keepHold(self))
+        {
+            messageTo(self, "gmActorHold", params, HOLD_LOOK, false);
         }
         return SCRIPT_CONTINUE;
     }
@@ -143,7 +238,7 @@ public class gm_actor extends script.base_script
             return;
         }
         utils.setScriptVar(self, VAR + ".defeated", 1);
-        if (hasObjVar(self, VAR + ".react.defeated.say"))
+        if (hasObjVar(self, VAR + ".react.defeated.say") && gm_bridge_lib.leased())
         {
             chat.chat(self, getStringObjVar(self, VAR + ".react.defeated.say"));
         }
@@ -175,10 +270,35 @@ public class gm_actor extends script.base_script
         return SCRIPT_CONTINUE;
     }
 
-    /** A reaction loaded in advance: say a line, then one action. Runs with no round trip to the agent. */
-    private static void react(obj_id self, String when, obj_id who) throws InterruptedException
+    /**
+     * A reaction loaded in advance: say a line, then one action. Runs with no round trip to the agent.
+     * Bridge 10: none without the service's lease, and a reaction set with "only" runs only for that one
+     * character, checked here, when it fires, with that character a player in reach (see reachable); anyone
+     * else, a pet or an NPC included, gets nothing, and one "held" event for each moment and each of them.
+     * Whether it ran.
+     */
+    private static boolean react(obj_id self, String when, obj_id who) throws InterruptedException
     {
         String base = VAR + ".react." + when;
+        if (!gm_bridge_lib.leased() || (!hasObjVar(self, base + ".say") && !hasObjVar(self, base + ".then")))
+        {
+            return false;
+        }
+        if (hasObjVar(self, base + ".only"))
+        {
+            String only = getStringObjVar(self, base + ".only");
+            boolean named = only.equals(gm_bridge_lib.oidString(who));
+            if (!named || !reachable(self, who))
+            {
+                String told = VAR + ".held." + when + "." + gm_bridge_lib.oidString(who);
+                if (!utils.hasScriptVar(self, told))
+                {
+                    utils.setScriptVar(self, told, 1);
+                    event(self, "held", who, when + (named ? ": the character is not a player in reach" : ": the reaction is only for " + only));
+                }
+                return false;
+            }
+        }
         String did = "";
         if (hasObjVar(self, base + ".say"))
         {
@@ -189,13 +309,20 @@ public class gm_actor extends script.base_script
         if (hasObjVar(self, base + ".then"))
         {
             String[] detail = new String[1];
-            act(self, getStringObjVar(self, base + ".then"), who, new dictionary(), detail);
+            String then = getStringObjVar(self, base + ".then");
+            act(self, then, who, new dictionary(), detail);
+            if (then.equals("attack") && hasObjVar(self, base + ".only"))
+            {
+                startHold(self, who); // the actor fights the named character and no one else
+                detail[0] += ", only " + gm_bridge_lib.oidString(who);
+            }
             did += (did.isEmpty() ? "" : "; ") + detail[0];
         }
         if (!did.isEmpty())
         {
             event(self, "reacted", who, when + ": " + did);
         }
+        return true;
     }
 
     public int gmActorDo(obj_id self, dictionary p) throws InterruptedException
@@ -206,10 +333,11 @@ public class gm_actor extends script.base_script
         try
         {
             obj_id target = p.containsKey("target_oid") ? getObjIdWithNull(Long.parseLong(p.getString("target_oid"))) : null;
-            if (isIdValid(target) && (!exists(target) || getDistance(self, target) > 200.0f || getDistance(self, target) < 0.0f))
+            // bridge 10: checked again here, as the action runs (a player, connected, in the world, on this scene)
+            if (isIdValid(target) && !reachable(self, target))
             {
                 ok = false;
-                detail[0] = "target is not within 200 m of the actor";
+                detail[0] = "target is not a player in the world within 200 m of the actor";
             }
             else
             {
@@ -331,6 +459,12 @@ public class gm_actor extends script.base_script
                 {
                     return false;
                 }
+                if (!reachable(self, target))
+                {
+                    detail[0] = "not attacking: the target is not a player in the world within 200 m of the actor";
+                    return false;
+                }
+                endHold(self); // an attack replaces a held one; a reaction's own attack holds again
                 setInvulnerable(self, false);
                 ai_lib.aiStopFollowing(self);
                 startCombat(self, target);
@@ -338,6 +472,7 @@ public class gm_actor extends script.base_script
                 detail[0] = "attacking";
                 return true;
             case "calm":
+                endHold(self);
                 stopCombat(self);
                 clearHateList(self);
                 setInvulnerable(self, true);
@@ -345,6 +480,7 @@ public class gm_actor extends script.base_script
                 return true;
             case "flee":
             {
+                endHold(self);
                 stopCombat(self);
                 clearHateList(self);
                 setInvulnerable(self, true);
@@ -381,8 +517,27 @@ public class gm_actor extends script.base_script
                     detail[0] = "give text (up to " + TEXT_MAX + " characters), then, or both";
                     return false;
                 }
+                // the one character the reaction may act on, resolved by gm.gm_bridge from "only" (bridge 10)
+                String only = gm_bridge_lib.str(p, "only_oid");
+                if (!only.isEmpty() && when.equals("defeated"))
+                {
+                    detail[0] = "only: for near, attacked, half or low (defeated runs no action)";
+                    return false;
+                }
+                if (only.isEmpty() && then.equals("attack"))
+                {
+                    detail[0] = "then=attack needs only: the one character the reaction may attack";
+                    return false;
+                }
                 String base = VAR + ".react." + when;
                 removeObjVar(self, base);
+                // a reaction set again may run again, and tells again whom it held back
+                utils.removeScriptVar(self, VAR + ".ran." + when);
+                utils.removeScriptVarTree(self, VAR + ".held." + when);
+                if (!only.isEmpty())
+                {
+                    setObjVar(self, base + ".only", only);
+                }
                 if (!text.isEmpty())
                 {
                     setObjVar(self, base + ".say", pgc_quests.useFilteredQuestText(text));
@@ -391,7 +546,7 @@ public class gm_actor extends script.base_script
                 {
                     setObjVar(self, base + ".then", then);
                 }
-                detail[0] = "reaction set for " + when;
+                detail[0] = "reaction set for " + when + (only.isEmpty() ? "" : ", only for " + only);
                 return true;
             }
             case "leave":

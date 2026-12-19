@@ -19,6 +19,10 @@ public class gm_prop extends script.base_script
 
     private static void event(obj_id self, String kind, obj_id who) throws InterruptedException
     {
+        if (!gm_bridge_lib.leased())
+        {
+            return;
+        }
         StringBuilder sb = new StringBuilder(",\"player\":").append(gm_bridge_lib.json(getStringObjVar(self, VAR + ".player")));
         sb.append(",\"oid\":").append(gm_bridge_lib.json(gm_bridge_lib.oidString(self)));
         sb.append(",\"kind\":").append(gm_bridge_lib.json(kind));
@@ -84,7 +88,8 @@ public class gm_prop extends script.base_script
 
     private static void found(obj_id self, obj_id player) throws InterruptedException
     {
-        if (hasObjVar(self, VAR + ".found"))
+        // bridge 10: a prop left after the service's lease ended completes nothing (gm.gm_lease removes it)
+        if (hasObjVar(self, VAR + ".found") || !gm_bridge_lib.leased())
         {
             sendSystemMessage(player, "There is nothing more here.", "");
             return;
