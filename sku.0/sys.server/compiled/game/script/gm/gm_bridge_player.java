@@ -813,8 +813,8 @@ public class gm_bridge_player extends script.base_script
             return false;
         }
         int range = gm_bridge_lib.num(p, "range", gm_bridge_lib.EFFECT_RANGE, gm_bridge_lib.EFFECT_RANGE_MIN, gm_bridge_lib.EFFECT_RANGE_MAX);
-        location at = getLocation(self);
-        int players = gm_bridge_lib.playEffect(file[0], at, range);
+        location at = getWorldLocation(self);
+        int players = gm_bridge_lib.playEffect(file[0], getLocation(self), range);
         detail[0] = "played " + name + " (" + file[0] + ") at " + (int)at.x + " " + (int)at.z + " on " + getCurrentSceneName() + " for " + players + " player(s) within " + range + " m";
         return true;
     }
@@ -1974,12 +1974,13 @@ public class gm_bridge_player extends script.base_script
     private static boolean doInspect(obj_id self, String[] detail) throws InterruptedException
     {
         location here = getLocation(self);
+        location world = getWorldLocation(self);
         String[] skills = getSkillListingForPlayer(self);
         int[] active = questGetAllActiveQuestIds(self);
         int[] completed = questGetAllCompletedQuestIds(self);
         int adminLevel = adminLevel(self);
         detail[0] = "level=" + getLevel(self) + " profession=" + getSkillTemplate(self) + " faction=" + factions.getFaction(self)
-                + " scene=" + getCurrentSceneName() + " x=" + (int)here.x + " y=" + (int)here.y + " z=" + (int)here.z + " indoors=" + isIdValid(here.cell)
+                + " scene=" + getCurrentSceneName() + " x=" + (int)world.x + " y=" + (int)world.y + " z=" + (int)world.z + " indoors=" + isIdValid(here.cell)
                 + " cash=" + getCashBalance(self) + " bank=" + getBankBalance(self)
                 + " skills=" + (skills == null ? 0 : skills.length)
                 + " quests_active=" + (active == null ? 0 : active.length) + " quests_completed=" + (completed == null ? 0 : completed.length)
@@ -2663,7 +2664,8 @@ public class gm_bridge_player extends script.base_script
             return false;
         }
         objects.add(gm_bridge_lib.oidString(made));
-        detail[0] = "placed \"" + name + "\" at " + (int)at.x + " " + (int)at.z + " on " + at.area + " for " + getPlayerName(self)
+        location world = getWorldLocation(made);
+        detail[0] = "placed \"" + name + "\" at " + (int)world.x + " " + (int)world.z + " on " + world.area + " for " + getPlayerName(self)
                 + (chronicle.isEmpty() ? "" : "; using it completes task " + getIntObjVar(made, gm_prop.VAR + ".task") + " of chronicle " + chronicle);
         return true;
     }

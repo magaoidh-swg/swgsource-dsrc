@@ -49,6 +49,22 @@ when a new one has been taken since. The bridge places nothing the game saves:
 an object whose template persists by default is destroyed again and refused.
 The game's own behaviour does not depend on it.
 
+## GCW point grants
+
+The service's `world action=place kind=gcw` uses the bridge's
+`world action=gcw`. The bridge submits the points to the game and answers
+`OK <id> region=<name> side=<imperial|rebel> points=<n>`. Read
+`world action=gcw_status` separately for the score after the game applies
+the points. Each lease off/on cycle that re-places a GCW world keeper grants
+its points again.
+
+## Task interest baseline
+
+For an already completed quest, a task interest returns
+`quest=complete task=none`. The bridge only reports task state while the
+quest is active, so `task=none` here says nothing about whether that task
+was completed.
+
 ## What a placed creature pays (bridge 10)
 
 A creature `spawn`, `scene`, `world` (`kind=npc`) or a `lair` places gives **no loot**

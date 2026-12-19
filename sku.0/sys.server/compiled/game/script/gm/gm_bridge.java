@@ -177,6 +177,16 @@ public class gm_bridge extends script.base_script
         return "ERROR " + id + " " + reason;
     }
 
+    private static String sceneRefusal(String scene) throws InterruptedException
+    {
+        if (scene.isEmpty())
+        {
+            return "scene: needed";
+        }
+        String current = getCurrentSceneName();
+        return scene.equals(current) ? null : "this game server runs " + current + ", not " + scene;
+    }
+
     private static String doWhois(String id, dictionary q) throws InterruptedException
     {
         obj_id player = getPlayerIdFromFirstName(gm_bridge_lib.str(q, "player").toLowerCase());
@@ -318,9 +328,10 @@ public class gm_bridge extends script.base_script
     private static String doEffectHere(String id, dictionary q) throws InterruptedException
     {
         String scene = gm_bridge_lib.str(q, "scene");
-        if (!scene.equals(getCurrentSceneName()))
+        String sceneWhy = sceneRefusal(scene);
+        if (sceneWhy != null)
         {
-            return err(id, "this game server runs " + getCurrentSceneName() + ", not " + scene);
+            return err(id, sceneWhy);
         }
         String name = gm_bridge_lib.str(q, "name");
         String[] file = new String[1];
@@ -434,9 +445,10 @@ public class gm_bridge extends script.base_script
             return err(id, "action: add, remove or check");
         }
         String scene = gm_bridge_lib.str(q, "scene");
-        if (!scene.equals(getCurrentSceneName()))
+        String sceneWhy = sceneRefusal(scene);
+        if (sceneWhy != null)
         {
-            return err(id, "this game server runs " + getCurrentSceneName() + ", not " + scene);
+            return err(id, sceneWhy);
         }
         String oid = gm_bridge_lib.str(q, "oid");
         if (!oid.matches("[1-9][0-9]{0,18}"))
@@ -470,7 +482,7 @@ public class gm_bridge extends script.base_script
         {
             return err(id, "category and sub: rows of planet_map_cat (poi, camp, city, cantina, ...)");
         }
-        location at = getLocation(o);
+        location at = getWorldLocation(o);
         if (!addPlanetaryMapLocation(o, name, (int)at.x, (int)at.z, category, sub, MLT_DYNAMIC, 0))
         {
             return err(id, "the game refused the place");
@@ -543,9 +555,10 @@ public class gm_bridge extends script.base_script
             return err(id, "action: density or richest");
         }
         String scene = gm_bridge_lib.str(q, "scene");
-        if (!scene.equals(getCurrentSceneName()))
+        String sceneWhy = sceneRefusal(scene);
+        if (sceneWhy != null)
         {
-            return err(id, "this game server runs " + getCurrentSceneName() + ", not " + scene);
+            return err(id, sceneWhy);
         }
         String type = gm_bridge_lib.str(q, "type");
         if (!type.matches("[A-Za-z0-9_]{1,60}"))
@@ -631,9 +644,10 @@ public class gm_bridge extends script.base_script
     private static String doPlace(String id, dictionary q) throws InterruptedException
     {
         String scene = gm_bridge_lib.str(q, "scene");
-        if (!scene.equals(getCurrentSceneName()))
+        String sceneWhy = sceneRefusal(scene);
+        if (sceneWhy != null)
         {
-            return err(id, "this game server runs " + getCurrentSceneName() + ", not " + scene);
+            return err(id, sceneWhy);
         }
         String[] asked = gm_bridge_lib.str(q, "pts").split(";");
         if (asked.length > 6)
@@ -859,9 +873,10 @@ public class gm_bridge extends script.base_script
             return err(id, "action: get or set");
         }
         String scene = gm_bridge_lib.str(q, "scene");
-        if (!scene.equals(getCurrentSceneName()))
+        String sceneWhy = sceneRefusal(scene);
+        if (sceneWhy != null)
         {
-            return err(id, "this game server runs " + getCurrentSceneName() + ", not " + scene);
+            return err(id, sceneWhy);
         }
         obj_id planet = getPlanetByName(scene);
         if (!isIdValid(planet))
@@ -988,9 +1003,10 @@ public class gm_bridge extends script.base_script
     {
         String action = gm_bridge_lib.str(q, "action");
         String scene = gm_bridge_lib.str(q, "scene");
-        if (!scene.equals(getCurrentSceneName()))
+        String sceneWhy = sceneRefusal(scene);
+        if (sceneWhy != null)
         {
-            return err(id, "this game server runs " + getCurrentSceneName() + ", not " + scene);
+            return err(id, sceneWhy);
         }
         obj_id planet = getPlanetByName(scene);
         if (!isIdValid(planet))
@@ -1162,7 +1178,8 @@ public class gm_bridge extends script.base_script
      *   remove: oids; destroys those this verb placed (a keeper takes its characters with it, and
      *          a place the "map" verb hung on it leaves the map); answers "removed=<oid>,..."
      *   gcw:   side=imperial|rebel, points, and region (a war score category) or scene, x, z (the
-     *          war region at that point); adds the points and answers "region=<name> imperial=<percent>".
+     *          war region at that point); submits the points and answers "region=<name> side=<side> points=<n>".
+     *          Read gcw_status separately for the score once the game has applied the points.
      *          The game saves the score and lets it decay; guards, patrols and banners that read
      *          it follow at their next spawn or check. To take it back, add the same to the other side.
      *   gcw_status: read only, any game server; region (a war score category), or scene (that planet's
@@ -1238,9 +1255,10 @@ public class gm_bridge extends script.base_script
             {
                 // the war region at a point: only the game server that runs the planet knows its regions
                 String where = gm_bridge_lib.str(q, "scene");
-                if (!where.equals(getCurrentSceneName()))
+                String sceneWhy = sceneRefusal(where);
+                if (sceneWhy != null)
                 {
-                    return err(id, "this game server runs " + getCurrentSceneName() + ", not " + where);
+                    return err(id, sceneWhy);
                 }
                 if (gm_bridge_lib.str(q, "x").isEmpty() || gm_bridge_lib.str(q, "z").isEmpty())
                 {
@@ -1277,16 +1295,17 @@ public class gm_bridge extends script.base_script
             {
                 adjustGcwRebelScore("gm_bridge", null, category, points);
             }
-            return ok(id, "region=" + category + " imperial=" + getGcwImperialScorePercentile(category));
+            return ok(id, "region=" + category + " side=" + side + " points=" + points);
         }
         if (!action.equals("place"))
         {
             return err(id, "action: place, check, remove, read, gcw or gcw_status");
         }
         String scene = gm_bridge_lib.str(q, "scene");
-        if (!scene.equals(getCurrentSceneName()))
+        String sceneWhy = sceneRefusal(scene);
+        if (sceneWhy != null)
         {
-            return err(id, "this game server runs " + getCurrentSceneName() + ", not " + scene);
+            return err(id, sceneWhy);
         }
         String change = gm_bridge_lib.str(q, "change");
         if (!change.matches("[a-z0-9_-]{1,32}"))
@@ -1581,9 +1600,10 @@ public class gm_bridge extends script.base_script
             return err(id, "action: place, check or remove");
         }
         String scene = gm_bridge_lib.str(q, "scene");
-        if (!scene.equals(getCurrentSceneName()))
+        String sceneWhy = sceneRefusal(scene);
+        if (sceneWhy != null)
         {
-            return err(id, "this game server runs " + getCurrentSceneName() + ", not " + scene);
+            return err(id, sceneWhy);
         }
         String change = gm_bridge_lib.str(q, "change");
         if (!change.matches("[a-z0-9_-]{1,32}"))
