@@ -656,8 +656,11 @@ public class gm_bridge_player extends script.base_script
                     return false;
                 }
                 String before = signalCounts(self, target);
+                // sendSignal is a messageTo with no delay to the player, who is self: base_class.messageTo calls the
+                // game's questSignal handler right here. It counts one signal; the step ends when that count
+                // reaches the number the step needs, and with a number above 1 only the count goes up.
                 groundquests.sendSignal(self, signal);
-                detail[0] = "sent signal " + signal + " to quest " + name + " task " + target[1] + " (before: " + before + "); the game moves the step on in a moment: read status";
+                detail[0] = "sent signal " + signal + " to quest " + name + " task " + target[1] + " (before: " + before + "); one signal counted: read status";
                 return true;
             }
             case "grant":
