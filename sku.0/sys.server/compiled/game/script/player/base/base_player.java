@@ -1324,7 +1324,6 @@ public class base_player extends script.base_script
         // gm bridge: login/logout events and the game-master verbs
         if (!hasScript(self, "gm.gm_bridge_player"))
         {
-            detachScript(self, "magaoidh.agent_player"); // its old name
             attachScript(self, "gm.gm_bridge_player");
         }
         obj_id[] atmosphericItems = getInventoryAndEquipment(self);
