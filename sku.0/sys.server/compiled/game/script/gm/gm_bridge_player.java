@@ -243,7 +243,10 @@ public class gm_bridge_player extends script.base_script
                     ok = doProp(self, p, detail, objects);
                     break;
                 case "narrate":
-                    ok = doNarrate(self, p, detail);
+                    ok = gm_bridge_lib.str(p, "how").equals("timer") ? doTimer(self, p, detail) : doNarrate(self, p, detail);
+                    break;
+                case "timer_close":
+                    ok = doTimerClose(self, p, detail);
                     break;
                 case "situation":
                     ok = doSituation(self, p, detail);
@@ -552,7 +555,7 @@ public class gm_bridge_player extends script.base_script
         return -1;
     }
 
-    /** Ground quests, as the QA quest tool does them: list, status, grant, complete (an active quest), clear. */
+    /** Ground quests, as the QA quest tool does them: list, status, grant, complete (an active quest), clear; and signal, as the game's own sender does it. */
     private static boolean doQuest(obj_id self, dictionary p, String[] detail) throws InterruptedException
     {
         String action = gm_bridge_lib.str(p, "action");
@@ -589,8 +592,77 @@ public class gm_bridge_player extends script.base_script
         switch (action)
         {
             case "status":
-                detail[0] = state;
+            {
+                // The steps of this quest that wait for a signal, read as the game's own handler reads them.
+                StringBuilder waits = new StringBuilder();
+                String own = questGetQuestName(questId);
+                for (String[] w : signalWaits(self))
+                {
+                    if (w[0].equals(own))
+                    {
+                        waits.append(" | waits task=").append(w[1]).append(" signals=").append(signalCounts(self, w));
+                    }
+                }
+                detail[0] = state + waits;
                 return true;
+            }
+            case "signal":
+            {
+                // Wake a step that waits for a signal, as the game's own sender does (groundquests.sendSignal).
+                // The game's handler wakes EVERY waiting step that listens for the name, in every quest of the
+                // player, so the signal is sent only when exactly one step listens: the one in this quest.
+                String signal = gm_bridge_lib.str(p, "signal");
+                if (!signal.matches("[A-Za-z0-9_-]{1,64}"))
+                {
+                    detail[0] = "signal: a signal name of letters, digits, _ and - (1 to 64)";
+                    return false;
+                }
+                if (!active)
+                {
+                    detail[0] = state + " (only an active quest can get a signal)";
+                    return false;
+                }
+                String own = questGetQuestName(questId);
+                String[] target = null;
+                List<String> others = new ArrayList<>();
+                StringBuilder waitsFor = new StringBuilder();
+                for (String[] w : signalWaits(self))
+                {
+                    if (w[0].equals(own))
+                    {
+                        waitsFor.append(waitsFor.length() == 0 ? "" : ",").append(w[2]);
+                    }
+                    if (!listensFor(w[2], signal))
+                    {
+                        continue;
+                    }
+                    if (target == null && w[0].equals(own))
+                    {
+                        target = w;
+                    }
+                    else
+                    {
+                        others.add(shortQuest(w[0]) + " task " + w[1]);
+                    }
+                }
+                if (target == null)
+                {
+                    detail[0] = "quest " + name + " does not wait for signal " + signal + (waitsFor.length() == 0 ? " (no step of it waits for a signal now)" : " (it waits for: " + waitsFor + ")");
+                    return false;
+                }
+                if (!others.isEmpty())
+                {
+                    detail[0] = "not sent: signal " + signal + " would also wake " + String.join(", ", others) + " (the game wakes every step that waits for it)";
+                    return false;
+                }
+                String before = signalCounts(self, target);
+                // sendSignal is a messageTo with no delay to the player, who is self: base_class.messageTo calls the
+                // game's questSignal handler right here. It counts one signal; the step ends when that count
+                // reaches the number the step needs, and with a number above 1 only the count goes up.
+                groundquests.sendSignal(self, signal);
+                detail[0] = "sent signal " + signal + " to quest " + name + " task " + target[1] + " (before: " + before + "); one signal counted: read status";
+                return true;
+            }
             case "grant":
             {
                 if (active)
@@ -639,6 +711,71 @@ public class gm_bridge_player extends script.base_script
                 detail[0] = "unknown action " + action;
                 return false;
         }
+    }
+
+    /**
+     * The steps that wait for a signal, from the objvars the game's wait_for_signal script keeps on the player
+     * (quest.wait_for_signal.<quest>.<task>, set when a step starts and removed when it ends): exactly the
+     * list its questSignal handler walks. Each is { quest, task, SIGNAL_NAME (comma list), NUM_REQUIRED (at least 1) }.
+     */
+    private static List<String[]> signalWaits(obj_id self) throws InterruptedException
+    {
+        List<String[]> waits = new ArrayList<>();
+        String root = groundquests.getTaskTypeObjVar(self, "wait_for_signal");
+        obj_var_list quests = root == null ? null : getObjVarList(self, root);
+        for (int i = 0; quests != null && i < quests.getNumItems(); ++i)
+        {
+            String quest = quests.getObjVar(i).getName();
+            int questId = questGetQuestId(quest);
+            obj_var_list tasks = getObjVarList(self, root + "." + quest);
+            for (int j = 0; questId != 0 && tasks != null && j < tasks.getNumItems(); ++j)
+            {
+                String task = tasks.getObjVar(j).getName();
+                int taskId = utils.stringToInt(task);
+                if (taskId < 0 || taskId > 15)
+                {
+                    continue;
+                }
+                String names = groundquests.getTaskStringDataEntry(questId, taskId, "SIGNAL_NAME");
+                int needed = groundquests.getTaskIntDataEntry(questId, taskId, "NUM_REQUIRED"); // -1 with no column: one signal
+                waits.add(new String[] { quest, task, names == null ? "" : names, Integer.toString(Math.max(1, needed)) });
+            }
+        }
+        return waits;
+    }
+
+    /** Whether a step's SIGNAL_NAME list holds the name, matched as the game's handler matches it (split on commas, exact). */
+    private static boolean listensFor(String names, String signal) throws InterruptedException
+    {
+        if (names == null || names.isEmpty())
+        {
+            return false;
+        }
+        for (String one : split(names, ','))
+        {
+            if (one.equals(signal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Each signal name of a waiting step with the signals counted so far: name(got/needed). */
+    private static String signalCounts(obj_id self, String[] w) throws InterruptedException
+    {
+        StringBuilder out = new StringBuilder();
+        String base = groundquests.getTaskTypeObjVar("wait_for_signal") + "." + w[0] + "." + w[1] + ".";
+        for (String one : w[2].isEmpty() ? new String[0] : split(w[2], ','))
+        {
+            out.append(out.length() == 0 ? "" : ",").append(one).append('(').append(getIntObjVar(self, base + one + ".count")).append('/').append(w[3]).append(')');
+        }
+        return out.length() == 0 ? "(no signal name in the table)" : out.toString();
+    }
+
+    private static String shortQuest(String quest)
+    {
+        return quest.startsWith("quest/") ? quest.substring(6) : quest;
     }
 
     /** Faction, as gm.cmd cmdSetFaction and cmdSetFactionStanding do it for a player. Rebel, Imperial or neutral only. */
@@ -2156,9 +2293,161 @@ public class gm_bridge_player extends script.base_script
                 return true;
             }
             default:
-                detail[0] = "how: message, box, comm or mail";
+                detail[0] = "how: message, box, comm, mail or timer";
                 return false;
         }
+    }
+
+    /** Script variable on the player: the page id of the countdown bar the bridge has open. One bar a player. */
+    public static final String TIMER_VAR = "gm_timer.pid";
+    /** The longest countdown bar, in seconds. */
+    public static final int TIMER_MAX = 3600;
+
+    /**
+     * narrate how=timer: the game's countdown bar (sui.SUI_COUNTDOWNTIMER) with our own prompt, through the
+     * game's text filter: text 1 to 200 characters, seconds 1 to 3600 (the bar's whole time), elapsed 0 to
+     * seconds - 1 (the time already gone; default 0). The bar draws no title, and shows the seconds left after
+     * the prompt. The client counts down by itself and does not close the bar at zero, and a second bar is
+     * drawn over the first: so an open bar is closed first, and gmBridgeTimerEnd closes this one at zero if it
+     * is still the open one. Nothing is saved: the page id is a script variable on the player.
+     * Each step is checked, as the game's own countdown does (sui.countdownTimerSUI): when setting the page,
+     * showing it, keeping its id or scheduling its end fails, the page is closed and forgotten, and the
+     * answer is a failure. An open bar that cannot be closed (the player's client is not connected) is
+     * a failure too, and no new bar is drawn.
+     */
+    private boolean doTimer(obj_id self, dictionary p, String[] detail) throws InterruptedException
+    {
+        String text = p.getString("text") == null ? "" : p.getString("text").trim();
+        if (text.isEmpty() || text.length() > 200)
+        {
+            detail[0] = "text: 1 to 200 characters for timer";
+            return false;
+        }
+        String secondsText = gm_bridge_lib.str(p, "seconds");
+        int seconds = secondsText.matches("[0-9]{1,5}") ? Integer.parseInt(secondsText) : -1;
+        if (seconds < 1 || seconds > TIMER_MAX)
+        {
+            detail[0] = "seconds: 1 to " + TIMER_MAX + " (the bar's whole time)";
+            return false;
+        }
+        String elapsedText = gm_bridge_lib.str(p, "elapsed");
+        int elapsed = elapsedText.isEmpty() ? 0 : elapsedText.matches("[0-9]{1,5}") ? Integer.parseInt(elapsedText) : -1;
+        if (elapsed < 0 || elapsed >= seconds)
+        {
+            detail[0] = "elapsed: 0 to seconds - 1 (the time already gone)";
+            return false;
+        }
+        text = pgc_quests.useFilteredQuestText(text);
+        String closed = closeTimer(self, -1);
+        if (closed == null)
+        {
+            detail[0] = "the open bar (page=" + utils.getIntScriptVar(self, TIMER_VAR) + ") could not be closed; no new bar";
+            return false;
+        }
+        closed = closed.isEmpty() ? "" : " (" + closed + ")";
+        int pid = createSUIPage(sui.SUI_COUNTDOWNTIMER, self, self, "noHandler");
+        if (pid < 0)
+        {
+            detail[0] = "the bar could not be opened" + closed;
+            return false;
+        }
+        dictionary end = new dictionary();
+        end.put("pageId", pid);
+        if (!setSUIProperty(pid, sui.COUNTDOWNTIMER_PROMPT, sui.PROP_TEXT, text)
+                || !setSUIProperty(pid, sui.THIS, sui.COUNTDOWNTIMER_TIMEVALUE, elapsed + "," + seconds)
+                || !showSUIPage(pid)
+                || !utils.setScriptVar(self, TIMER_VAR, pid)
+                || !messageTo(self, "gmBridgeTimerEnd", end, seconds - elapsed, false))
+        {
+            // a partial bar: close it (a page never shown is only dropped) and forget its id
+            forceCloseSUIPage(pid);
+            if (utils.hasScriptVar(self, TIMER_VAR) && utils.getIntScriptVar(self, TIMER_VAR) == pid)
+            {
+                utils.removeScriptVar(self, TIMER_VAR);
+            }
+            detail[0] = "the bar could not be opened" + closed;
+            return false;
+        }
+        detail[0] = "timer shown page=" + pid + " seconds=" + seconds + " left=" + (seconds - elapsed) + closed;
+        return true;
+    }
+
+    /**
+     * timer_close: closes the bridge's countdown bar of the player. With page (the id narrate how=timer
+     * answered), only that bar: a later one is left open. Answers "closed page=<n>" when it closed, "gone
+     * page=<n>" when the game no longer has that page (both forget it), and a failure, keeping the id, when
+     * the page is there but cannot be closed.
+     */
+    private static boolean doTimerClose(obj_id self, dictionary p, String[] detail) throws InterruptedException
+    {
+        String page = gm_bridge_lib.str(p, "page");
+        long pageId = page.matches("[0-9]{1,10}") ? Long.parseLong(page) : -1;
+        if (!page.isEmpty() && (pageId < 0 || pageId > Integer.MAX_VALUE))
+        {
+            detail[0] = "page: the page id narrate how=timer answered, or leave it out";
+            return false;
+        }
+        if (!utils.hasScriptVar(self, TIMER_VAR))
+        {
+            detail[0] = "no bar open";
+            return true;
+        }
+        int open = utils.getIntScriptVar(self, TIMER_VAR);
+        if (!page.isEmpty() && pageId != open)
+        {
+            detail[0] = "page " + page + " is not the open bar (page=" + open + "); left open";
+            return false;
+        }
+        String closed = closeTimer(self, open);
+        if (closed == null)
+        {
+            detail[0] = "page " + open + " could not be closed (the player's client is not connected); still the open bar";
+            return false;
+        }
+        detail[0] = closed;
+        return true;
+    }
+
+    /**
+     * Closes the open bar (any, with pid -1; else only that page). Answers "" when there is none to close,
+     * "closed page=<n>" when it closed, "gone page=<n>" when the game no longer has the page (the player's
+     * pages are dropped at logout), forgetting the id in both; null, keeping the id, when the page is there
+     * but could not be closed. forceCloseSUIPage fails only for a missing page or a page whose player has no
+     * client (ServerUIManager::closePage); setting a property, which only the bridge's own page would carry
+     * and which is never shown, tells the two apart (it fails only for a missing page).
+     */
+    private static String closeTimer(obj_id self, int pid) throws InterruptedException
+    {
+        if (!utils.hasScriptVar(self, TIMER_VAR) || (pid >= 0 && utils.getIntScriptVar(self, TIMER_VAR) != pid))
+        {
+            return "";
+        }
+        int open = utils.getIntScriptVar(self, TIMER_VAR);
+        String result;
+        if (forceCloseSUIPage(open))
+        {
+            result = "closed page=" + open;
+        }
+        else if (!setSUIProperty(open, sui.THIS, "gmBridgeProbe", "1"))
+        {
+            result = "gone page=" + open;
+        }
+        else
+        {
+            return null;
+        }
+        utils.removeScriptVar(self, TIMER_VAR);
+        return result;
+    }
+
+    /**
+     * The bar's time is over: close it, if it is still the open bar (a later bar is not closed by an earlier
+     * timer). A bar that cannot be closed now keeps its id; the next timer or timer_close tries again.
+     */
+    public int gmBridgeTimerEnd(obj_id self, dictionary params) throws InterruptedException
+    {
+        closeTimer(self, params.getInt("pageId"));
+        return SCRIPT_CONTINUE;
     }
 
     /** Script variables on the player for each window "ask" has open: gm_ask.<page id>.id, .kind, .choices. */
