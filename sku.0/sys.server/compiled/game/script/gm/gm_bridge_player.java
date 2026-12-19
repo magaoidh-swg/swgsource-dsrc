@@ -64,6 +64,7 @@ public class gm_bridge_player extends script.base_script
     {
         endCleanAtLogout(self); // bridge 10: a clean that runs, or is queued, answers now
         utils.removeScriptVarTree(self, INTEREST); // interests do not outlive the session
+        utils.removeScriptVarTree(self, ASK); // the engine drops the player's windows at logout: none can answer later
         writeLoginEvent(self, "logout");
         return SCRIPT_CONTINUE;
     }
@@ -1176,6 +1177,7 @@ public class gm_bridge_player extends script.base_script
             if (clean)
             {
                 scrub(self);
+                closeWindows(self);
                 utils.removeScriptVarTree(self, INTEREST);
                 utils.removeScriptVarTree(self, CHRONICLE);
                 utils.removeScriptVar(self, SURVEY_VAR);
@@ -4249,6 +4251,12 @@ public class gm_bridge_player extends script.base_script
             detail[0] = "the bar could not be opened" + closed;
             return false;
         }
+        String lease = gm_bridge_lib.leaseId();
+        utils.setScriptVar(self, TIMER_LEASE, lease);
+        if (!lease.isEmpty())
+        {
+            startWindowLook(self); // bridge 10: the bar closes once its lease is not the live lease
+        }
         detail[0] = "timer shown page=" + pid + " seconds=" + seconds + " left=" + (seconds - elapsed) + closed;
         return true;
     }
@@ -4318,6 +4326,7 @@ public class gm_bridge_player extends script.base_script
             return null;
         }
         utils.removeScriptVar(self, TIMER_VAR);
+        utils.removeScriptVar(self, TIMER_LEASE);
         return result;
     }
 
@@ -4331,8 +4340,19 @@ public class gm_bridge_player extends script.base_script
         return SCRIPT_CONTINUE;
     }
 
-    /** Script variables on the player for each window "ask" has open: gm_ask.<page id>.id, .kind, .choices. */
+    /**
+     * Script variables on the player for each window "ask" has open: gm_ask.<page id>.id, .kind, .choices, and
+     * .lease (the id of the lease it was opened under, "" without one); gm_ask.pids lists the open page ids.
+     */
     public static final String ASK = "gm_ask";
+    /** The open page ids of "ask", comma-separated. */
+    public static final String ASK_PIDS = ASK + ".pids";
+    /** The longest a window of "ask" stays open, in seconds, and its time when the call gives none. */
+    public static final int ASK_MAX = 3600;
+    /** Script variable on the player: the id of the lease the countdown bar was opened under. */
+    public static final String TIMER_LEASE = "gm_timer.lease";
+    /** Script variable on the player while a look at the lease of its windows is queued (gmBridgeWindowLook). */
+    public static final String WINDOW_LOOK = "gm_window.look";
     private static final String[] WAYPOINT_COLORS = { "blue", "green", "orange", "yellow", "purple", "white" };
 
     /**
@@ -4344,6 +4364,10 @@ public class gm_bridge_player extends script.base_script
      *   kind=text:  a line the player types (the game allows 127 characters)
      *   kind=ok:    a message with OK only; OK answers "yes" (bridge 8)
      * ask is the id the caller gives the question; title is up to 60 characters, text 1 to 1000.
+     * seconds (1 to 3600, default 3600): the window's time. At its end gmBridgeAskEnd closes it on the
+     * client and drops its record, and no answer is written. A window opened under a lease closes the same
+     * way once that is not the live lease (gmBridgeWindowLook, within LEASE_LOOK seconds).
+     * action=close (with ask): closes every window of that question now, the same way; nothing is written.
      */
     private static boolean doAsk(obj_id self, dictionary p, String[] detail) throws InterruptedException
     {
@@ -4351,6 +4375,25 @@ public class gm_bridge_player extends script.base_script
         if (!ask.matches("[A-Za-z0-9_-]{1,40}"))
         {
             detail[0] = "ask: the question's id ([A-Za-z0-9_-]{1,40})";
+            return false;
+        }
+        String action = gm_bridge_lib.str(p, "action");
+        if (action.equals("close"))
+        {
+            String closed = closeAsks(self, ask);
+            detail[0] = closed.isEmpty() ? "no window ask=" + ask : "closed ask=" + ask + " page=" + closed;
+            return true;
+        }
+        if (!action.isEmpty() && !action.equals("open"))
+        {
+            detail[0] = "action: open (the default) or close";
+            return false;
+        }
+        String secondsText = gm_bridge_lib.str(p, "seconds");
+        int seconds = secondsText.isEmpty() ? ASK_MAX : secondsText.matches("[0-9]{1,5}") ? Integer.parseInt(secondsText) : -1;
+        if (seconds < 1 || seconds > ASK_MAX)
+        {
+            detail[0] = "seconds: 1 to " + ASK_MAX + " (how long the window stays open)";
             return false;
         }
         String title = gm_bridge_lib.str(p, "title");
@@ -4419,14 +4462,161 @@ public class gm_bridge_player extends script.base_script
             detail[0] = "the window could not be opened";
             return false;
         }
+        String lease = gm_bridge_lib.leaseId();
         utils.setScriptVar(self, ASK + "." + pid + ".id", ask);
         utils.setScriptVar(self, ASK + "." + pid + ".kind", kind);
+        utils.setScriptVar(self, ASK + "." + pid + ".lease", lease);
         if (kind.equals("list"))
         {
             utils.setScriptVar(self, ASK + "." + pid + ".choices", choices);
         }
+        String pids = utils.getStringScriptVar(self, ASK_PIDS);
+        utils.setScriptVar(self, ASK_PIDS, (pids == null || pids.isEmpty() ? "" : pids + ",") + pid);
+        dictionary end = new dictionary();
+        end.put("pageId", pid);
+        end.put("ask", ask);
+        if (!messageTo(self, "gmBridgeAskEnd", end, seconds, false))
+        {
+            closeAsk(self, pid); // a window that could not be given its end is not left open
+            detail[0] = "the window could not be given its time; closed again";
+            return false;
+        }
+        if (!lease.isEmpty())
+        {
+            startWindowLook(self);
+        }
         detail[0] = "asked " + ask + " (" + kind + "); the answer is an \"answer\" event";
         return true;
+    }
+
+    /** The page ids of "ask" open now. */
+    private static List<Integer> askPids(obj_id self) throws InterruptedException
+    {
+        List<Integer> out = new ArrayList<>();
+        String pids = utils.getStringScriptVar(self, ASK_PIDS);
+        for (String s : pids == null ? new String[0] : pids.split(","))
+        {
+            if (s.matches("[0-9]{1,10}"))
+            {
+                out.add(Integer.valueOf(s));
+            }
+        }
+        return out;
+    }
+
+    /** Forget a window of "ask": its record and its place in ASK_PIDS. A click on it is then ignored (gmBridgeAnswer). */
+    private static void forgetAsk(obj_id self, int pid) throws InterruptedException
+    {
+        utils.removeScriptVarTree(self, ASK + "." + pid);
+        List<String> keep = new ArrayList<>();
+        for (int other : askPids(self))
+        {
+            if (other != pid)
+            {
+                keep.add(Integer.toString(other));
+            }
+        }
+        if (keep.isEmpty())
+        {
+            utils.removeScriptVar(self, ASK_PIDS);
+        }
+        else
+        {
+            utils.setScriptVar(self, ASK_PIDS, String.join(",", keep));
+        }
+    }
+
+    /**
+     * Close a window of "ask": its record is dropped first, so the close (or any later click) writes no answer, then
+     * the page is closed on the client (forceCloseSUIPage; it fails only for a page the game no longer has or a
+     * player whose client is not connected, and the engine drops a player's pages at logout).
+     */
+    private static void closeAsk(obj_id self, int pid) throws InterruptedException
+    {
+        forgetAsk(self, pid);
+        forceCloseSUIPage(pid);
+    }
+
+    /** Close every window of the question ask; answers their page ids, comma-separated ("" for none). */
+    private static String closeAsks(obj_id self, String ask) throws InterruptedException
+    {
+        List<String> closed = new ArrayList<>();
+        for (int pid : askPids(self))
+        {
+            if (ask == null || ask.equals(utils.getStringScriptVar(self, ASK + "." + pid + ".id")))
+            {
+                closeAsk(self, pid);
+                closed.add(Integer.toString(pid));
+            }
+        }
+        return String.join(",", closed);
+    }
+
+    /** A window's time is over: close it, if it is still open as that question (gmBridgeAnswer may have ended it). */
+    public int gmBridgeAskEnd(obj_id self, dictionary params) throws InterruptedException
+    {
+        int pid = params.getInt("pageId");
+        String ask = params.getString("ask");
+        if (ask != null && ask.equals(utils.getStringScriptVar(self, ASK + "." + pid + ".id")))
+        {
+            closeAsk(self, pid);
+        }
+        return SCRIPT_CONTINUE;
+    }
+
+    /** Queue a look at the lease of the player's windows (gmBridgeWindowLook), unless one is queued. */
+    private static void startWindowLook(obj_id self) throws InterruptedException
+    {
+        if (!utils.hasScriptVar(self, WINDOW_LOOK))
+        {
+            utils.setScriptVar(self, WINDOW_LOOK, 1);
+            messageTo(self, "gmBridgeWindowLook", null, gm_bridge_lib.LEASE_LOOK, false);
+        }
+    }
+
+    /**
+     * Every LEASE_LOOK seconds while the player has a window of "ask" or the countdown bar open that was opened under a
+     * lease: a window whose lease is not the live lease (it ran out, was ended, handback mode ended it, or a new one
+     * was taken since) is closed on the client and its record dropped. A bar that cannot be closed now (the client is
+     * not connected) keeps its id and is looked at again.
+     */
+    public int gmBridgeWindowLook(obj_id self, dictionary params) throws InterruptedException
+    {
+        utils.removeScriptVar(self, WINDOW_LOOK);
+        String live = gm_bridge_lib.leaseId();
+        boolean again = false;
+        for (int pid : askPids(self))
+        {
+            String stamp = utils.getStringScriptVar(self, ASK + "." + pid + ".lease");
+            if (stamp != null && !stamp.isEmpty())
+            {
+                if (stamp.equals(live))
+                {
+                    again = true;
+                }
+                else
+                {
+                    closeAsk(self, pid);
+                }
+            }
+        }
+        String timer = utils.getStringScriptVar(self, TIMER_LEASE);
+        if (utils.hasScriptVar(self, TIMER_VAR) && timer != null && !timer.isEmpty())
+        {
+            again |= timer.equals(live) || closeTimer(self, -1) == null;
+        }
+        if (again)
+        {
+            startWindowLook(self);
+        }
+        return SCRIPT_CONTINUE;
+    }
+
+    /** Close every window of the bridge's that has a lifetime: those of "ask" and the countdown bar (handback clean). */
+    private static void closeWindows(obj_id self) throws InterruptedException
+    {
+        closeAsks(self, null);
+        closeTimer(self, -1);
     }
 
     /**
@@ -4435,7 +4625,8 @@ public class gm_bridge_player extends script.base_script
      */
     public int gmBridgeAnswer(obj_id self, dictionary params) throws InterruptedException
     {
-        String var = ASK + "." + params.getInt("pageId");
+        int pid = params.getInt("pageId");
+        String var = ASK + "." + pid;
         if (!utils.hasScriptVar(self, var + ".id"))
         {
             return SCRIPT_CONTINUE;
@@ -4476,7 +4667,7 @@ public class gm_bridge_player extends script.base_script
                 sb.append(",\"text\":").append(gm_bridge_lib.json(typed.length() > sui.MAX_INPUT_LENGTH ? typed.substring(0, sui.MAX_INPUT_LENGTH) : typed));
             }
         }
-        utils.removeScriptVarTree(self, var);
+        forgetAsk(self, pid);
         gm_bridge_lib.writeEvent("answer", sb.append(",\"answer\":").append(gm_bridge_lib.json(answer)).toString());
         return SCRIPT_CONTINUE;
     }

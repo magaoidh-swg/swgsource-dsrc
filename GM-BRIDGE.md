@@ -94,6 +94,64 @@ The service's `world action=place kind=gcw` uses the bridge's
 the points. Each lease off/on cycle that re-places a GCW world keeper grants
 its points again.
 
+The game does not apply a grant at once. `adjustGcwImperialScore` and
+`adjustGcwRebelScore` only queue the points in the Tatooine planet object's
+memory on the game server that took them (`PlanetObject::adjustGcwImperialScore`).
+A game server that is not authoritative for that object sends its queue to the
+one that is within 10 seconds; that one adds its queue to the score objvars
+(`gcwScore.Imp.<region>`, `gcwScore.Reb.<region>`, which `gcw_status` reads)
+60 seconds after the first adjustment it queued (`PlanetObject::updateGcwTrackingData`).
+So a `gcw_status` read within about 70 seconds of a grant shows the score
+without it (for a region that had none, `imperial=unknown points=0`). No script
+can read or hasten that queue.
+
+From bridge 10 (`hello` answers `gcwPending=1`) the read says so. The game
+server that took a grant keeps it as a system property of its Java VM
+(`gm.bridge.gcw.<region>`, memory only, like the lease), with the score objvars
+as they were before the first grant still waiting. While that record holds,
+`gcw_status` on that game server ends its answer with
+` pending=<region>:<imperial|rebel>:<points>[,...]` (one entry for each side
+with points waiting; for `scene=` the entries of every region of the planet,
+after `regions=`). The figures before it stay the game's score as it stands.
+The record is dropped, and the suffix with it, once either side's score objvar
+of that region differs from what it was (the game applied its queue, or its
+decay rewrote the region) or 120 seconds after the latest grant to it. An
+answer with nothing waiting is exactly as before. A read sent to another game
+server than the one that took the grant does not know it and shows the score
+without the suffix until the game applies the points.
+
+## Windows and what closes them (bridge 10)
+
+The bridge opens these windows on a player's client (`hello` answers
+`askEnds=1` for the closing described here):
+
+| Window | Opened by | What closes it |
+| --- | --- | --- |
+| `ask` (`yesno`, `list`, `text`, `ok`) | `gmBridgeDo` `ask` | The player (Yes, No, OK, Cancel or the window's close), which writes the one `answer` event. Its time: `seconds` (1 to 3600, default 3600), after which `gmBridgeAskEnd` closes it. The end of its lease: a window opened under a lease is closed by `gmBridgeWindowLook`, every 30 seconds while such a window is open, once that lease is not the live one (it ran out, `lease action=off`, handback mode, or a new lease since). `ask action=close ask=<id>`: every window of that question at once. A handback clean of the character. The logout (the engine drops the player's pages; the bridge drops their records). |
+| The countdown bar (`narrate how=timer`) | `gmBridgeDo` `narrate` | Its time (`gmBridgeTimerEnd`), the next bar, `timer_close`; from bridge 10 also the end of its lease (`gmBridgeWindowLook`, as above) and a handback clean. |
+| `narrate how=box` | `gmBridgeDo` `narrate` | The player only, or the logout. It has no lifetime, no handler and no record: it answers nothing. |
+| The NewsNet edition (`gm.gm_news`, Read Headline) | the terminal's menu | The player only, or the logout. It has no lifetime, no handler and no record. |
+
+The bridge opens no other window (no reward choice and no conversation window).
+
+Closing an `ask` window drops its record (`gm_ask.<page id>` and its place in
+`gm_ask.pids`) first and then closes the page on the client
+(`forceCloseSUIPage`). A click the client still sends for a page whose record
+is gone writes nothing, so a question that has ended can never answer. A
+close at its time, at the end of its lease, by `action=close`, at a handback
+clean or at a logout writes no `answer` event: the service records the
+question's end itself. `ask action=close` answers the result
+`closed ask=<id> page=<page id>[,...]`, or `no window ask=<id>` (also ok) when
+none of that question is open. A window opened without a lease closes only at
+its time, by the player, by `action=close`, at a clean or at the logout. When
+the window's end cannot be queued the window is closed again and `ask` fails
+(`the window could not be given its time; closed again`).
+
+`forceCloseSUIPage` fails only for a page the game no longer has or a player
+whose client is not connected; an `ask` record is dropped either way. The
+countdown bar keeps its id when it cannot be closed (as before), and the look
+tries again 30 seconds later.
+
 ## Task interest baseline
 
 For an already completed quest, a task interest returns
