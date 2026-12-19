@@ -1,6 +1,7 @@
 package script.gm;
 
 import script.*;
+import script.library.gm_bridge_lib;
 import script.library.sui;
 import script.library.utils;
 
@@ -32,6 +33,53 @@ public class gm_news extends script.base_script
     public static final String VAR_STAMP = "gm_news.stamp";
     /** Script variable on a terminal: the mark of the newest headline this terminal has shown. */
     public static final String VAR_SHOWN = "gm_news.shown";
+    /** Script variable on a player: the mark of the newest headline a terminal has called out to them (bridge 10). */
+    public static final String VAR_HEARD = "gm_news.heard";
+    /** The terminal's call-out reaches players this near (a trigger volume of the terminal's own). */
+    public static final String VOLUME = "gmNewsNear";
+    public static final float NEAR_RANGE = 20.0f;
+
+    public int OnInitialize(obj_id self) throws InterruptedException
+    {
+        createTriggerVolume(VOLUME, NEAR_RANGE, true);
+        return SCRIPT_CONTINUE;
+    }
+
+    public int OnAttach(obj_id self) throws InterruptedException
+    {
+        createTriggerVolume(VOLUME, NEAR_RANGE, true);
+        return SCRIPT_CONTINUE;
+    }
+
+    /**
+     * The terminal's call-out for a fresh headline (bridge 10, swg-gamemaster#395): a player who comes near
+     * a NewsNet terminal while the planet's edition is not over and carries a stamp this player has not
+     * heard yet reads, in the chat box, "NewsNet: <title>" (the title the bridge passed through the game's
+     * text filter). Once a player for each stamp, whichever terminal: the same text sent again keeps its
+     * stamp. Nothing without the service's lease. The game's own bark (chat from the terminal) cannot be
+     * used: a terminal has no command queue, so its spatial chat is dropped.
+     */
+    public int OnTriggerVolumeEntered(obj_id self, String volumeName, obj_id breacher) throws InterruptedException
+    {
+        if (!VOLUME.equals(volumeName) || !isIdValid(breacher) || !isPlayer(breacher) || !gm_bridge_lib.leased())
+        {
+            return SCRIPT_CONTINUE;
+        }
+        obj_id planet = getPlanetByName(getCurrentSceneName());
+        if (!showing(planet, getCalendarTime()))
+        {
+            return SCRIPT_CONTINUE;
+        }
+        String stamp = utils.getStringScriptVar(planet, VAR_STAMP);
+        if (stamp == null || stamp.isEmpty() || stamp.equals(utils.getStringScriptVar(breacher, VAR_HEARD)))
+        {
+            return SCRIPT_CONTINUE;
+        }
+        utils.setScriptVar(breacher, VAR_HEARD, stamp);
+        String title = utils.getStringScriptVar(planet, VAR_TITLE);
+        sendSystemMessage(breacher, title == null || title.isEmpty() ? "NewsNet has a new headline." : "NewsNet: " + title, "");
+        return SCRIPT_CONTINUE;
+    }
 
     /** Whether the planet (a valid object) has an edition whose time is not over at now (calendar seconds). */
     public static boolean showing(obj_id planet, int now) throws InterruptedException
@@ -51,7 +99,11 @@ public class gm_news extends script.base_script
         if (stamp != null && !stamp.equals(utils.getStringScriptVar(self, VAR_SHOWN)))
         {
             utils.setScriptVar(self, VAR_SHOWN, stamp);
-            // swg-gamemaster#395: the terminal's call-out for a fresh headline goes here, once a stamp (not built: unproven in the client)
+        }
+        // a player who read the headline needs no call-out for it
+        if (stamp != null)
+        {
+            utils.setScriptVar(player, VAR_HEARD, stamp);
         }
         // the game's own script would open a second window with its war headline
         return SCRIPT_OVERRIDE;

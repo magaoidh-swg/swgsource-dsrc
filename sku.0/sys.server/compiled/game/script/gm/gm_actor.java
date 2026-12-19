@@ -25,6 +25,10 @@ public class gm_actor extends script.base_script
 
     private static void event(obj_id self, String kind, obj_id who, String text) throws InterruptedException
     {
+        if (!gm_bridge_lib.leased())
+        {
+            return; // bridge 10: without the service's lease the actor reports nothing (gm.gm_lease removes it)
+        }
         StringBuilder sb = new StringBuilder(",\"scene\":").append(gm_bridge_lib.json(getStringObjVar(self, VAR + ".scene")));
         sb.append(",\"actor\":").append(gm_bridge_lib.json(gm_bridge_lib.oidString(self)));
         sb.append(",\"kind\":").append(gm_bridge_lib.json(kind));
@@ -143,7 +147,7 @@ public class gm_actor extends script.base_script
             return;
         }
         utils.setScriptVar(self, VAR + ".defeated", 1);
-        if (hasObjVar(self, VAR + ".react.defeated.say"))
+        if (hasObjVar(self, VAR + ".react.defeated.say") && gm_bridge_lib.leased())
         {
             chat.chat(self, getStringObjVar(self, VAR + ".react.defeated.say"));
         }
@@ -175,10 +179,23 @@ public class gm_actor extends script.base_script
         return SCRIPT_CONTINUE;
     }
 
-    /** A reaction loaded in advance: say a line, then one action. Runs with no round trip to the agent. */
+    /**
+     * A reaction loaded in advance: say a line, then one action. Runs with no round trip to the agent.
+     * Bridge 10: none without the service's lease, and a reaction set with "only" runs only for that one
+     * character, checked here, when it fires (anyone else, a pet included, gets a "held" event and nothing).
+     */
     private static void react(obj_id self, String when, obj_id who) throws InterruptedException
     {
         String base = VAR + ".react." + when;
+        if (!gm_bridge_lib.leased() || (!hasObjVar(self, base + ".say") && !hasObjVar(self, base + ".then")))
+        {
+            return;
+        }
+        if (hasObjVar(self, base + ".only") && !getStringObjVar(self, base + ".only").equals(gm_bridge_lib.oidString(who)))
+        {
+            event(self, "held", who, when + ": the reaction is only for " + getStringObjVar(self, base + ".only"));
+            return;
+        }
         String did = "";
         if (hasObjVar(self, base + ".say"))
         {
@@ -381,8 +398,24 @@ public class gm_actor extends script.base_script
                     detail[0] = "give text (up to " + TEXT_MAX + " characters), then, or both";
                     return false;
                 }
+                // the one character the reaction may act on, resolved by gm.gm_bridge from "only" (bridge 10)
+                String only = gm_bridge_lib.str(p, "only_oid");
+                if (!only.isEmpty() && when.equals("defeated"))
+                {
+                    detail[0] = "only: for near, attacked, half or low (defeated runs no action)";
+                    return false;
+                }
+                if (only.isEmpty() && then.equals("attack"))
+                {
+                    detail[0] = "then=attack needs only: the one character the reaction may attack";
+                    return false;
+                }
                 String base = VAR + ".react." + when;
                 removeObjVar(self, base);
+                if (!only.isEmpty())
+                {
+                    setObjVar(self, base + ".only", only);
+                }
                 if (!text.isEmpty())
                 {
                     setObjVar(self, base + ".say", pgc_quests.useFilteredQuestText(text));
@@ -391,7 +424,7 @@ public class gm_actor extends script.base_script
                 {
                     setObjVar(self, base + ".then", then);
                 }
-                detail[0] = "reaction set for " + when;
+                detail[0] = "reaction set for " + when + (only.isEmpty() ? "" : ", only for " + only);
                 return true;
             }
             case "leave":

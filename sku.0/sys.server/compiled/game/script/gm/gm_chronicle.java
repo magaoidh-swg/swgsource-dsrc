@@ -22,6 +22,10 @@ public class gm_chronicle extends script.base_script
 
     private static void event(obj_id self, String kind, int task) throws InterruptedException
     {
+        if (!gm_bridge_lib.leased())
+        {
+            return; // bridge 10: no observation without the service's lease on this game server
+        }
         StringBuilder sb = new StringBuilder(",\"player\":").append(gm_bridge_lib.json(getStringObjVar(self, VAR + ".player")));
         sb.append(",\"oid\":").append(gm_bridge_lib.json(gm_bridge_lib.oidString(self)));
         sb.append(",\"kind\":").append(gm_bridge_lib.json(kind));
@@ -48,7 +52,8 @@ public class gm_chronicle extends script.base_script
     /** Report what has changed since the last look: tasks completed, then the end. Each once. */
     private static void look(obj_id self) throws InterruptedException
     {
-        if (!hasObjVar(self, VAR + ".active"))
+        // without the lease nothing is reported or marked told: the next look with one reports what changed
+        if (!hasObjVar(self, VAR + ".active") || !gm_bridge_lib.leased())
         {
             return;
         }

@@ -56,11 +56,15 @@ public class gm_bridge extends script.base_script
     public String holiday(String q) throws InterruptedException { return handle("holiday", q); }
     public String lair(String q) throws InterruptedException { return handle("lair", q); }
     public String timer_close(String q) throws InterruptedException { return handle("timer_close", q); }
+    public String lease(String q) throws InterruptedException { return handle("lease", q); }
+    public String interest(String q) throws InterruptedException { return handle("interest", q); }
+    public String effect(String q) throws InterruptedException { return handle("effect", q); }
+    public String handback(String q) throws InterruptedException { return handle("handback", q); }
 
     /** The protocol this bridge speaks (swg-gamemaster docs/design/gm-bridge-protocol.md). */
     public static final int PROTOCOL = 2;
     /** The version of the bridge's scripts. Raised with every change to the bridge. */
-    public static final int VERSION = 9;
+    public static final int VERSION = 10;
 
     // Console context has no self: never call base_class helpers that use getSelf() (messageTo, LOG).
     private static String handle(String method, String strParam) throws InterruptedException
@@ -109,6 +113,13 @@ public class gm_bridge extends script.base_script
                     return doTell(id, q);
                 case "actor":
                     return doActor(id, q);
+                case "lease":
+                    return doLease(id, q);
+                case "effect":
+                    // at a place: on the planet's game server; at a player: on the player's
+                    return gm_bridge_lib.str(q, "player").isEmpty() ? doEffectHere(id, q) : dispatch(id, q);
+                case "handback":
+                    return gm_bridge_lib.str(q, "player").isEmpty() ? doHandbackHere(id) : dispatch(id, q);
                 case "broadcast":
                     // galaxy-wide needs no player; planet and area go to the named player's server
                     if (gm_bridge_lib.str(q, "scope").equals("galaxy"))
@@ -210,6 +221,9 @@ public class gm_bridge extends script.base_script
      * the list cannot fall behind.
      * detached=1: an object "world" or "prop" places loses its template's scripts unless the call says scripts=keep.
      * builder, builderCredits: [CharacterBuilder] builderEnabled and creditsEnabled are on (bridge 8).
+     * From bridge 10: "lease=<0/1> leaseLeft=<s> interestCap=<n> reserved=gm:<0/1>,support:<0/1>": this game
+     * server's lease (see doLease), the most interests a character keeps, and whether the game refuses the
+     * two names players tell (datatables/name/reserved.tab), read with the game's own name check.
      */
     private static String doHello(String id)
     {
@@ -225,7 +239,100 @@ public class gm_bridge extends script.base_script
         java.util.Collections.sort(verbs);
         return ok(id, "protocol=" + PROTOCOL + " bridge=" + VERSION + " verbs=" + String.join(",", verbs) + " eval=" + (evalOn() ? "1" : "0")
                 + " scene=" + getCurrentSceneName() + " detached=1 builder=" + (builderOn("builderEnabled") ? "1" : "0")
-                + " builderCredits=" + (builderOn("creditsEnabled") ? "1" : "0"));
+                + " builderCredits=" + (builderOn("creditsEnabled") ? "1" : "0")
+                + " " + leaseLine(false) + " interestCap=" + gm_bridge_player.INTEREST_MAX
+                + " reserved=gm:" + (isNameReserved("gm") ? "1" : "0") + ",support:" + (isNameReserved("support") ? "1" : "0"));
+    }
+
+    /** "lease=<0/1> leaseLeft=<s>", or with scene "lease=<0/1> left=<s> scene=<scene>". */
+    private static String leaseLine(boolean reply)
+    {
+        boolean on = gm_bridge_lib.leased();
+        int left = on ? gm_bridge_lib.leaseLeft() : 0;
+        return reply ? "lease=" + (on ? "1" : "0") + " left=" + left + " scene=" + getCurrentSceneName()
+                : "lease=" + (on ? "1" : "0") + " leaseLeft=" + left;
+    }
+
+    /**
+     * The bridge's lease on this game server (bridge 10). No player. It holds for the game server the
+     * line is sent to (each game server has its own; "game enumerate" lists them), in that game server's
+     * memory: a game server starts without one. While it runs, the bridge observes players (login,
+     * logout, survey, report, Chronicle, scene and prop events, interests) and what it placed stands.
+     * Without it the bridge writes none of those events, refuses to place anything or to keep an
+     * interest, and what it placed removes itself within LEASE_LOOK seconds (gm.gm_lease).
+     *   renew: ttl (60 to 3600 seconds from now); answers "lease=1 left=<ttl> scene=<scene>"
+     *   off:   ends it now; answers "lease=0 left=0 scene=<scene>"
+     *   get:   answers "lease=<0/1> left=<s> scene=<scene>"
+     */
+    private static String doLease(String id, dictionary q) throws InterruptedException
+    {
+        String action = gm_bridge_lib.str(q, "action");
+        if (action.equals("renew"))
+        {
+            String ttlText = gm_bridge_lib.str(q, "ttl");
+            int ttl = ttlText.matches("[0-9]{1,5}") ? Integer.parseInt(ttlText) : -1;
+            if (ttl < gm_bridge_lib.LEASE_MIN || ttl > gm_bridge_lib.LEASE_MAX)
+            {
+                return err(id, "ttl: 60 to 3600 seconds");
+            }
+            gm_bridge_lib.setLease(ttl);
+        }
+        else if (action.equals("off"))
+        {
+            gm_bridge_lib.setLease(0);
+        }
+        else if (!action.equals("get"))
+        {
+            return err(id, "action: renew, off or get");
+        }
+        return ok(id, leaseLine(true));
+    }
+
+    /**
+     * An effect at a place on this planet (bridge 10), for the players near it. No player. It runs on the
+     * game server of the scene. name: an immediate_effect row of the game's storyteller table (its 26 rows,
+     * st_ie_...), whose file it plays; scene, x, z; range (16 to 165 m, default 80): who is sent it.
+     * Places no object and keeps nothing. Answers "played=<name> file=<file> scene=<scene> x=<x> z=<z> players=<n>".
+     */
+    private static String doEffectHere(String id, dictionary q) throws InterruptedException
+    {
+        String scene = gm_bridge_lib.str(q, "scene");
+        if (!scene.equals(getCurrentSceneName()))
+        {
+            return err(id, "this game server runs " + getCurrentSceneName() + ", not " + scene);
+        }
+        String name = gm_bridge_lib.str(q, "name");
+        String[] file = new String[1];
+        String why = gm_bridge_lib.effectFile(name, file);
+        if (why != null)
+        {
+            return err(id, why);
+        }
+        if (gm_bridge_lib.str(q, "x").isEmpty() || gm_bridge_lib.str(q, "z").isEmpty())
+        {
+            return err(id, "x and z: where on the planet's ground");
+        }
+        float x = gm_bridge_lib.num(q, "x", 0, -8000, 8000);
+        float z = gm_bridge_lib.num(q, "z", 0, -8000, 8000);
+        int range = gm_bridge_lib.num(q, "range", gm_bridge_lib.EFFECT_RANGE, gm_bridge_lib.EFFECT_RANGE_MIN, gm_bridge_lib.EFFECT_RANGE_MAX);
+        int players = gm_bridge_lib.playEffect(file[0], new location(x, getHeightAtLocation(x, z), z, scene), range);
+        return ok(id, "played=" + name + " file=" + file[0] + " scene=" + scene + " x=" + (int)x + " z=" + (int)z + " players=" + players);
+    }
+
+    /**
+     * What the bridge changed that the game keeps for everyone (bridge 10), so its removal can be checked.
+     * No player; any game server. The only such change is the login message (the objvar galaxyMessage on
+     * the Tatooine planet object, set by "motd"; the game's own /setLoginMessage sets the same, so it may
+     * not be the bridge's). Answers "motd=<0/1> scene=<scene>". Read only.
+     */
+    private static String doHandbackHere(String id) throws InterruptedException
+    {
+        obj_id planet = getPlanetByName("tatooine");
+        if (!isIdValid(planet))
+        {
+            return err(id, "this game server has no tatooine planet object");
+        }
+        return ok(id, "motd=" + (hasObjVar(planet, MOTD_VAR) ? "1" : "0") + " scene=" + getCurrentSceneName());
     }
 
     /** A row of the engine's table of map categories. The engine refuses an unknown one without a word. */
@@ -1114,6 +1221,10 @@ public class gm_bridge extends script.base_script
         float x = gm_bridge_lib.num(q, "x", 0, -8000, 8000);
         float z = gm_bridge_lib.num(q, "z", 0, -8000, 8000);
         int yaw = gm_bridge_lib.num(q, "yaw", 0, -180, 360);
+        if (!gm_bridge_lib.leased())
+        {
+            return err(id, gm_bridge_lib.NOT_LEASED + "; nothing placed");
+        }
         location center = new location(x, getHeightAtLocation(x, z), z, scene);
         List<String> made = new ArrayList<>();
         String kind = gm_bridge_lib.str(q, "kind");
@@ -1145,6 +1256,8 @@ public class gm_bridge extends script.base_script
             }
             setYaw(o, yaw);
             setObjVar(o, WORLD_VAR, change);
+            // it removes itself once the service no longer holds the lease
+            attachScript(o, "gm.gm_lease");
             made.add(gm_bridge_lib.oidString(o));
         }
         else if (kind.equals("npc"))
@@ -1192,6 +1305,8 @@ public class gm_bridge extends script.base_script
                 destroyObject(keeper);
                 return err(id, "the character could not be created (unknown mobile?)");
             }
+            // the keeper removes itself, and so its characters, once the service no longer holds the lease
+            attachScript(keeper, "gm.gm_lease");
             return ok(id, "objects=" + gm_bridge_lib.oidString(keeper) + " actors=" + actors);
         }
         else
@@ -1278,12 +1393,18 @@ public class gm_bridge extends script.base_script
         int level = gm_bridge_lib.num(q, "level", 1, 1, 90);
         float x = gm_bridge_lib.num(q, "x", 0, -8000, 8000);
         float z = gm_bridge_lib.num(q, "z", 0, -8000, 8000);
+        if (!gm_bridge_lib.leased())
+        {
+            return err(id, gm_bridge_lib.NOT_LEASED + "; nothing placed");
+        }
         obj_id lair = createObject(LAIR_TEMPLATE, new location(x, getHeightAtLocation(x, z), z, scene));
         if (!isIdValid(lair))
         {
             return err(id, "the lair could not be created");
         }
         setObjVar(lair, WORLD_VAR, change);
+        // it removes itself, and the game's lair script its creatures, once the service no longer holds the lease
+        attachScript(lair, "gm.gm_lease");
         setObjVar(lair, "spawning.intDifficultyLevel", level);
         setObjVar(lair, "spawning.lairDifficulty", create.getLairDifficulty(Math.max(1, level - 5), level + 5, level));
         setObjVar(lair, "spawning.lairType", lairType);
@@ -1344,6 +1465,17 @@ public class gm_bridge extends script.base_script
                 return err(id, "target is not an online player");
             }
             q.put("target_oid", gm_bridge_lib.oidString(player));
+        }
+        // react: the one character a reaction may act on (bridge 10); kept on the actor and checked when it fires
+        String only = gm_bridge_lib.str(q, "only").toLowerCase();
+        if (!only.isEmpty())
+        {
+            obj_id who = only.matches("[a-z'-]{2,40}") ? getPlayerIdFromFirstName(only) : null;
+            if (!isIdValid(who))
+            {
+                return err(id, "only: not a character's first name");
+            }
+            q.put("only_oid", gm_bridge_lib.oidString(who));
         }
         if (!remoteMessageTo(getObjIdWithNull(Long.parseLong(oid)), "gmActorDo", q.pack(), 0, false, null, null))
         {

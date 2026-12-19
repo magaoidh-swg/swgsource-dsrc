@@ -60,6 +60,10 @@ public class gm_world extends script.base_script
     /** Fill every slot whose character is missing; one that was defeated comes back after the respawn time. */
     private void keep(obj_id self) throws InterruptedException
     {
+        if (!gm_bridge_lib.leased())
+        {
+            return; // bridge 10: no character comes back without the service's lease; gm.gm_lease removes the keeper
+        }
         String mobile = getStringObjVar(self, VAR + ".mobile");
         String name = getStringObjVar(self, VAR + ".name");
         String mood = getStringObjVar(self, VAR + ".mood");
