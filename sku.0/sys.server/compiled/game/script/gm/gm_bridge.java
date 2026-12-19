@@ -55,6 +55,7 @@ public class gm_bridge extends script.base_script
     public String weather(String q) throws InterruptedException { return handle("weather", q); }
     public String holiday(String q) throws InterruptedException { return handle("holiday", q); }
     public String lair(String q) throws InterruptedException { return handle("lair", q); }
+    public String timer_close(String q) throws InterruptedException { return handle("timer_close", q); }
 
     /** The protocol this bridge speaks (swg-gamemaster docs/design/gm-bridge-protocol.md). */
     public static final int PROTOCOL = 2;
@@ -791,9 +792,12 @@ public class gm_bridge extends script.base_script
      * The edition the NewsNet terminals of this planet show (gm.gm_news). No player. It runs on the
      * game server the request was sent to, which must be the one that runs the scene. Kept in script
      * variables on the planet object: nothing is saved, so the caller sends it again after a restart.
-     *   set:   scene, title (up to 60 characters), text (1 to 1000 characters, line breaks allowed);
-     *          answers "set scene=<scene> chars=<n>"
+     *   set:   scene, title (up to 60 characters), text (1 to 1000 characters, line breaks allowed),
+     *          ttl (60 to 86400 seconds: after that the terminals show the game's own headline again,
+     *          unless the caller sent the edition again), and optionally stamp (the newest headline's
+     *          mark, [A-Za-z0-9_.:-]{1,40}); answers "set scene=<scene> chars=<n> ttl=<s>"
      *   clear: scene; the terminals show the game's own headline again; answers "cleared scene=<scene>"
+     *   get:   scene; answers "set=0 scene=<scene>", or "set=1 scene=<scene> chars=<n> left=<s> stamp=<stamp>"
      */
     private static String doNews(String id, dictionary q) throws InterruptedException
     {
@@ -806,13 +810,33 @@ public class gm_bridge extends script.base_script
         obj_id planet = getPlanetByName(scene);
         if (action.equals("clear"))
         {
-            utils.removeScriptVar(planet, gm_news.VAR_TEXT);
-            utils.removeScriptVar(planet, gm_news.VAR_TITLE);
+            utils.removeScriptVarTree(planet, "gm_news");
             return ok(id, "cleared scene=" + scene);
+        }
+        if (action.equals("get"))
+        {
+            if (!gm_news.showing(planet))
+            {
+                return ok(id, "set=0 scene=" + scene);
+            }
+            String stamp = utils.getStringScriptVar(planet, gm_news.VAR_STAMP);
+            return ok(id, "set=1 scene=" + scene + " chars=" + utils.getStringScriptVar(planet, gm_news.VAR_TEXT).length()
+                    + " left=" + (utils.getIntScriptVar(planet, gm_news.VAR_UNTIL) - getCalendarTime()) + " stamp=" + (stamp == null ? "" : stamp));
         }
         if (!action.equals("set"))
         {
-            return err(id, "action: set or clear");
+            return err(id, "action: set, clear or get");
+        }
+        String ttlText = gm_bridge_lib.str(q, "ttl");
+        int ttl = ttlText.matches("[0-9]{1,5}") ? Integer.parseInt(ttlText) : -1;
+        if (ttl < 60 || ttl > 86400)
+        {
+            return err(id, "ttl: 60 to 86400 seconds");
+        }
+        String stamp = gm_bridge_lib.str(q, "stamp");
+        if (!stamp.isEmpty() && !stamp.matches("[A-Za-z0-9_.:-]{1,40}"))
+        {
+            return err(id, "stamp: [A-Za-z0-9_.:-]{1,40}, or leave it out");
         }
         String text = gm_bridge_lib.str(q, "text");
         if (text.isEmpty() || text.length() > 1000)
@@ -826,7 +850,111 @@ public class gm_bridge extends script.base_script
         }
         utils.setScriptVar(planet, gm_news.VAR_TEXT, text);
         utils.setScriptVar(planet, gm_news.VAR_TITLE, title);
-        return ok(id, "set scene=" + scene + " chars=" + text.length());
+        utils.setScriptVar(planet, gm_news.VAR_UNTIL, getCalendarTime() + ttl);
+        if (stamp.isEmpty())
+        {
+            utils.removeScriptVar(planet, gm_news.VAR_STAMP);
+        }
+        else
+        {
+            utils.setScriptVar(planet, gm_news.VAR_STAMP, stamp);
+        }
+        return ok(id, "set scene=" + scene + " chars=" + text.length() + " ttl=" + ttl);
+    }
+
+    /** The game's table of war score categories. */
+    private static final String GCW_TABLE = "datatables/gcw/gcw_score_category.iff";
+
+    /**
+     * world action=gcw_status: read only, no player, any game server.
+     *   region=<category>: "region=<category> imperial=<percent|unknown> points=<n>"
+     *   scene=<planet>:    "scene=<planet> regions=<category>:<percent|unknown>:<points>,..." for each
+     *                      gcw_region_<planet>_<n> of the table
+     */
+    private static String doGcwStatus(String id, dictionary q) throws InterruptedException
+    {
+        String region = gm_bridge_lib.str(q, "region");
+        String scene = gm_bridge_lib.str(q, "scene");
+        if (region.isEmpty() == scene.isEmpty())
+        {
+            return err(id, "region or scene: one of the two");
+        }
+        obj_id tatooine = getPlanetByName("tatooine");
+        if (!isIdValid(tatooine))
+        {
+            return err(id, "this game server has no tatooine planet object, which keeps the war score");
+        }
+        if (!region.isEmpty())
+        {
+            if (!region.matches("[a-z0-9_]{3,64}") || dataTableSearchColumnForString(region, "CategoryName", GCW_TABLE) < 0)
+            {
+                return err(id, "region: not a war score category (gcw_region_<planet>_<n>)");
+            }
+            String[] status = gcwStatus(tatooine, region).split(":");
+            return ok(id, "region=" + region + " imperial=" + status[0] + " points=" + status[1]);
+        }
+        if (!scene.matches("[a-z0-9_]{1,32}"))
+        {
+            return err(id, "scene: a planet's name");
+        }
+        StringBuilder out = new StringBuilder();
+        int rows = dataTableGetNumRows(GCW_TABLE);
+        for (int row = 0; row < rows; ++row)
+        {
+            String category = dataTableGetString(GCW_TABLE, row, "CategoryName");
+            if (category != null && category.matches("gcw_region_" + scene + "_[0-9]+"))
+            {
+                out.append(out.length() == 0 ? "" : ",").append(category).append(':').append(gcwStatus(tatooine, category));
+            }
+        }
+        if (out.length() == 0)
+        {
+            return err(id, "scene: " + scene + " has no war regions");
+        }
+        return ok(id, "scene=" + scene + " regions=" + out);
+    }
+
+    /**
+     * Who holds a war score category, as "<imperial percent|unknown>:<points>". The engine's
+     * getGcwImperialScorePercentile answers 50 both for a tie and for no score: with no master guild
+     * object (ServerUniverse::getGcwImperialScorePercentile), for a category the guild has not counted
+     * (GuildObject::getGcwImperialScorePercentile), and for an unknown category or under one point on both
+     * sides together (Pvp::calculateGcwImperialScorePercentile). The score itself is kept on the Tatooine
+     * planet object as the objvars gcwScore.Imp.<category> and gcwScore.Reb.<category>, two numbers each,
+     * scaled by 1000 and removed when they fall to 0 (PlanetObject::adjustGcwImperialScore and its decay).
+     * So under one point in all is "unknown", and a 50 from the native while those numbers say otherwise is
+     * "unknown" too: the game has not counted it yet.
+     */
+    private static String gcwStatus(obj_id tatooine, String category) throws InterruptedException
+    {
+        long imperial = gcwScore(tatooine, "gcwScore.Imp." + category);
+        long total = imperial + gcwScore(tatooine, "gcwScore.Reb." + category);
+        long points = total / 1000;
+        if (total < 1000)
+        {
+            return "unknown:" + points;
+        }
+        int percent = getGcwImperialScorePercentile(category);
+        if (percent == 50 && imperial * 100 / total != 50)
+        {
+            return "unknown:" + points;
+        }
+        return percent + ":" + points;
+    }
+
+    /** One side's score of a category, as the engine adds it up: the two numbers of the objvar, each at least 0. */
+    private static long gcwScore(obj_id tatooine, String objvar) throws InterruptedException
+    {
+        obj_id[] pair = hasObjVar(tatooine, objvar) ? getObjIdArrayObjVar(tatooine, objvar) : null;
+        long sum = 0;
+        for (int i = 0; pair != null && i < pair.length && i < 2; ++i)
+        {
+            if (pair[i] != null)
+            {
+                sum += Math.max(0L, pair[i].getValue());
+            }
+        }
+        return sum;
     }
 
     /** Marks what the "world" verb placed; its value is the id of the change it belongs to. */
@@ -850,10 +978,17 @@ public class gm_bridge extends script.base_script
      *          war region at that point); adds the points and answers "region=<name> imperial=<percent>".
      *          The game saves the score and lets it decay; guards, patrols and banners that read
      *          it follow at their next spawn or check. To take it back, add the same to the other side.
+     *   gcw_status: read only, any game server; region (a war score category), or scene (that planet's
+     *          war regions, gcw_region_<scene>_<n>); answers "region=<name> imperial=<percent|unknown> points=<n>",
+     *          or "scene=<scene> regions=<name>:<percent|unknown>:<points>,...". See gcwStatus.
      */
     private static String doWorld(String id, dictionary q) throws InterruptedException
     {
         String action = gm_bridge_lib.str(q, "action");
+        if (action.equals("gcw_status"))
+        {
+            return doGcwStatus(id, q);
+        }
         if (action.equals("check") || action.equals("remove"))
         {
             StringBuilder out = new StringBuilder();
@@ -954,7 +1089,7 @@ public class gm_bridge extends script.base_script
         }
         if (!action.equals("place"))
         {
-            return err(id, "action: place, check, remove or gcw");
+            return err(id, "action: place, check, remove, gcw or gcw_status");
         }
         String scene = gm_bridge_lib.str(q, "scene");
         if (!scene.equals(getCurrentSceneName()))
