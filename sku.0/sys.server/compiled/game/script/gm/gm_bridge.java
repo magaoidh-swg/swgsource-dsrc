@@ -276,7 +276,9 @@ public class gm_bridge extends script.base_script
      * and "grant" takes kind=loot; "payout=loot:none,xp:stock": what spawn, scene, world (kind=npc) and lair place
      * gives no loot unless the call says loot=stock, and the game's own experience unless it says xp=none;
      * "handbackClean=1 handbackMode=<0/1>": handback takes action=clean and resume, and whether this game server
-     * is in handback mode.
+     * is in handback mode; "askEnds=1": ask takes seconds and action=close, and its windows and the countdown bar
+     * close on the client at their time, at the end of their lease and at a handback clean; "gcwPending=1":
+     * gcw_status names this game server's grants the game's score does not show yet.
      */
     private static String doHello(String id)
     {
@@ -295,7 +297,8 @@ public class gm_bridge extends script.base_script
                 + " builderCredits=" + (builderOn("creditsEnabled") ? "1" : "0")
                 + " " + leaseLine(false) + " interestCap=" + gm_bridge_player.INTEREST_MAX
                 + " reserved=gm:" + (isNameReserved("gm") ? "1" : "0") + ",support:" + (isNameReserved("support") ? "1" : "0")
-                + " chroniclePerform=1 lootGrant=1 payout=loot:none,xp:stock handbackClean=1 handbackMode=" + (gm_bridge_lib.handbackMode() ? "1" : "0"));
+                + " chroniclePerform=1 lootGrant=1 payout=loot:none,xp:stock handbackClean=1 handbackMode=" + (gm_bridge_lib.handbackMode() ? "1" : "0")
+                + " askEnds=1 gcwPending=1");
     }
 
     /** "lease=<0/1> leaseLeft=<s>", or with scene "lease=<0/1> left=<s> scene=<scene>": the clock read once. */
@@ -1130,6 +1133,8 @@ public class gm_bridge extends script.base_script
      *   region=<category>: "region=<category> imperial=<percent|unknown> points=<n>"
      *   scene=<planet>:    "scene=<planet> regions=<category>:<percent|unknown>:<points>,..." for each
      *                      gcw_region_<planet>_<n> of the table
+     * Both from the game's score as it stands; bridge 10 adds " pending=<category>:<imperial|rebel>:<points>,..."
+     * for what this game server granted that the score does not show yet (gcwPending).
      */
     private static String doGcwStatus(String id, dictionary q) throws InterruptedException
     {
@@ -1151,13 +1156,14 @@ public class gm_bridge extends script.base_script
                 return err(id, "region: not a war score category (gcw_region_<planet>_<n>)");
             }
             String[] status = gcwStatus(tatooine, region).split(":");
-            return ok(id, "region=" + region + " imperial=" + status[0] + " points=" + status[1]);
+            return ok(id, "region=" + region + " imperial=" + status[0] + " points=" + status[1] + pendingWords(region, gcwPending(tatooine, region)));
         }
         if (!scene.matches("[a-z0-9_]{1,32}"))
         {
             return err(id, "scene: a planet's name");
         }
         StringBuilder out = new StringBuilder();
+        StringBuilder pending = new StringBuilder();
         int rows = dataTableGetNumRows(GCW_TABLE);
         for (int row = 0; row < rows; ++row)
         {
@@ -1165,13 +1171,18 @@ public class gm_bridge extends script.base_script
             if (category != null && category.matches("gcw_region_" + scene + "_[0-9]+"))
             {
                 out.append(out.length() == 0 ? "" : ",").append(category).append(':').append(gcwStatus(tatooine, category));
+                String words = pendingWords(category, gcwPending(tatooine, category));
+                if (!words.isEmpty())
+                {
+                    pending.append(pending.length() == 0 ? words : "," + words.substring(" pending=".length()));
+                }
             }
         }
         if (out.length() == 0)
         {
             return err(id, "scene: " + scene + " has no war regions");
         }
-        return ok(id, "scene=" + scene + " regions=" + out);
+        return ok(id, "scene=" + scene + " regions=" + out + pending);
     }
 
     /**
@@ -1210,6 +1221,79 @@ public class gm_bridge extends script.base_script
         return sum;
     }
 
+    /**
+     * A GCW grant of this game server's the game has not put in its score yet (bridge 10). adjustGcwImperialScore and
+     * adjustGcwRebelScore only queue the points in the planet object's memory (PlanetObject::adjustGcwImperialScore);
+     * the game server that is authoritative for the Tatooine planet object adds them to the score objvars 60 seconds
+     * after the first queued adjustment, and any other game server sends its queue there within 10 seconds first
+     * (PlanetObject::updateGcwTrackingData). No script can read that queue or hasten it, so the bridge keeps what it
+     * granted itself, as a system property of this game server's Java VM (memory only, like the lease):
+     * "gm.bridge.gcw.<category>" = "<imperial points> <rebel points> <imperial raw> <rebel raw> <granted ms>", the raw
+     * sums being the score objvars read when the first of them was granted, the time the latest grant's. It is the
+     * game's once either raw sum has changed (the game rewrote the category: it applied its queue, or decayed it) or
+     * GCW_PENDING_MS has passed since the latest grant.
+     */
+    private static final String GCW_PENDING = "gm.bridge.gcw.";
+    private static final long GCW_PENDING_MS = 120000L;
+
+    /** What this game server granted to category that the score does not show yet: { imperial, rebel } points, or null. */
+    private static long[] gcwPending(obj_id tatooine, String category) throws InterruptedException
+    {
+        synchronized (System.getProperties())
+        {
+            String v = System.getProperty(GCW_PENDING + category);
+            if (v == null)
+            {
+                return null;
+            }
+            try
+            {
+                String[] f = v.split(" ");
+                if (System.currentTimeMillis() - Long.parseLong(f[4]) < GCW_PENDING_MS
+                        && Long.parseLong(f[2]) == gcwScore(tatooine, "gcwScore.Imp." + category)
+                        && Long.parseLong(f[3]) == gcwScore(tatooine, "gcwScore.Reb." + category))
+                {
+                    return new long[] { Long.parseLong(f[0]), Long.parseLong(f[1]) };
+                }
+            }
+            catch (RuntimeException e)
+            {
+                // an unreadable record is dropped below
+            }
+            System.clearProperty(GCW_PENDING + category);
+            return null;
+        }
+    }
+
+    /** Keep a grant of points to side in category until the game's score shows it (see gcwPending). */
+    private static void gcwGranted(obj_id tatooine, String category, boolean imperial, int points) throws InterruptedException
+    {
+        synchronized (System.getProperties())
+        {
+            long[] was = gcwPending(tatooine, category);
+            String held = was == null ? null : System.getProperty(GCW_PENDING + category);
+            String[] f = held == null ? null : held.split(" ");
+            long imp = (was == null ? 0L : was[0]) + (imperial ? points : 0);
+            long reb = (was == null ? 0L : was[1]) + (imperial ? 0 : points);
+            // the raw sums of the first grant still waiting are kept; the time is the latest grant's
+            String raw = f != null ? f[2] + " " + f[3]
+                    : gcwScore(tatooine, "gcwScore.Imp." + category) + " " + gcwScore(tatooine, "gcwScore.Reb." + category);
+            System.setProperty(GCW_PENDING + category, imp + " " + reb + " " + raw + " " + System.currentTimeMillis());
+        }
+    }
+
+    /** " pending=<category>:<imperial|rebel>:<points>[,...]" for what gcwPending holds, "" for nothing. */
+    private static String pendingWords(String category, long[] pending)
+    {
+        if (pending == null || (pending[0] <= 0L && pending[1] <= 0L))
+        {
+            return "";
+        }
+        String imp = pending[0] > 0L ? category + ":imperial:" + pending[0] : "";
+        String reb = pending[1] > 0L ? category + ":rebel:" + pending[1] : "";
+        return " pending=" + imp + (!imp.isEmpty() && !reb.isEmpty() ? "," : "") + reb;
+    }
+
     /** Marks what the "world" verb placed; its value is the id of the change it belongs to. */
     public static final String WORLD_VAR = "gm_world";
     /** The unseen object that keeps the characters of an npc change. */
@@ -1234,12 +1318,15 @@ public class gm_bridge extends script.base_script
      *          a place the "map" verb hung on it leaves the map); answers "removed=<oid>,..."
      *   gcw:   side=imperial|rebel, points, and region (a war score category) or scene, x, z (the
      *          war region at that point); submits the points and answers "region=<name> side=<side> points=<n>".
-     *          Read gcw_status separately for the score once the game has applied the points.
+     *          Read gcw_status separately for the score once the game has applied the points (within about 70
+     *          seconds); until then gcw_status on this game server names them as pending (see gcwPending).
      *          The game saves the score and lets it decay; guards, patrols and banners that read
      *          it follow at their next spawn or check. To take it back, add the same to the other side.
      *   gcw_status: read only, any game server; region (a war score category), or scene (that planet's
      *          war regions, gcw_region_<scene>_<n>); answers "region=<name> imperial=<percent|unknown> points=<n>",
-     *          or "scene=<scene> regions=<name>:<percent|unknown>:<points>,...". See gcwStatus.
+     *          or "scene=<scene> regions=<name>:<percent|unknown>:<points>,...". See gcwStatus. Bridge 10: either
+     *          ends " pending=<name>:<imperial|rebel>:<points>,..." while this game server holds grants the
+     *          game's score does not show yet (gcwPending), and has no such suffix otherwise.
      *   read:  bridge 10, read only, no lease; oids (1 to READ_MAX); see doWorldRead.
      */
     private static String doWorld(String id, dictionary q) throws InterruptedException
@@ -1341,6 +1428,11 @@ public class gm_bridge extends script.base_script
             if (!category.matches("[a-z0-9_]{3,64}") || dataTableSearchColumnForString(category, "CategoryName", "datatables/gcw/gcw_score_category.iff") < 0)
             {
                 return err(id, "region: not a war score category (gcw_region_<planet>_<n>)");
+            }
+            obj_id tatooine = getPlanetByName("tatooine");
+            if (isIdValid(tatooine))
+            {
+                gcwGranted(tatooine, category, side.equals("imperial"), points); // read before: the raw score without it
             }
             if (side.equals("imperial"))
             {
