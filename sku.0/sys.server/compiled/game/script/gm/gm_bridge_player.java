@@ -41,7 +41,7 @@ public class gm_bridge_player extends script.base_script
         {
             if (gm_bridge_lib.handbackMode())
             {
-                handBack(self, "login", "-", true); // bridge 10: base_player attached it again; it goes again
+                queueLoginClean(self); // bridge 10: base_player attached it again; it is cleaned once the login has finished
                 return SCRIPT_CONTINUE;
             }
             writeLoginEvent(self, "login");
@@ -53,7 +53,7 @@ public class gm_bridge_player extends script.base_script
     {
         if (gm_bridge_lib.handbackMode())
         {
-            handBack(self, "login", "-", false);
+            queueLoginClean(self);
             return SCRIPT_CONTINUE;
         }
         writeLoginEvent(self, "login");
@@ -263,12 +263,12 @@ public class gm_bridge_player extends script.base_script
     }
 
     /**
-     * Whether a trigger has anything to look at: an interest kept and the lease held. Every trigger asks this first,
-     * so with no interest, or without the lease, it returns before anything is allocated, read, queued or written.
+     * Whether a trigger has anything to look at: the lease held, then an interest kept. Every trigger asks this first,
+     * so without the lease, or with no interest, it returns before anything is allocated, read, queued or written.
      */
     private static boolean listening(obj_id self) throws InterruptedException
     {
-        return utils.hasScriptVar(self, INTEREST + ".keys") && gm_bridge_lib.leased();
+        return gm_bridge_lib.leased() && utils.hasScriptVar(self, INTEREST + ".keys");
     }
 
     /** The interests of a kind a trigger may act on: leased, not expired (those are dropped), no check queued. */
@@ -821,12 +821,17 @@ public class gm_bridge_player extends script.base_script
 
     /** The roots of the objvars the bridge's scripts write on objects. */
     private static final String[] HANDBACK_OBJVARS = { "gm_chronicle", "gm_prop", "gm_world", "gm_world_keeper", "gm_actor", "gm_lease", "gm_payout" };
-    /** At most this many objects of the inventory and the datapad are looked at in one call. */
+    /** At most this many objects of the inventory and the datapad are looked at in one read. */
     public static final int HANDBACK_MAX = 1000;
-    /** At most this many characters of items in one answer; the rest is the next page (from). */
+    /** At most this many characters of items in one answer; the rest is the next page (from), or "+<n> more". */
     public static final int HANDBACK_CHARS = 2000;
+    /** A clean job looks at no more than this many objects in one step; the next step is a message to self. */
+    public static final int HANDBACK_STEP = 200;
     /** This script, as attached: the observer goes last, once the character is clean. */
     public static final String OBSERVER = "gm.gm_bridge_player";
+    /** Script variables on a character (memory only) while a clean job runs: the job's stamp, and its list of objects. */
+    public static final String HANDBACK_JOB = "gm_handback.job";
+    public static final String HANDBACK_ITEMS = "gm_handback.items";
 
     /** The bridge's scripts on an object (gm_bridge_lib.BRIDGE_SCRIPTS and no other), "+"-separated, or "none". */
     private static String bridgeScripts(obj_id o) throws InterruptedException
@@ -859,7 +864,7 @@ public class gm_bridge_player extends script.base_script
     /** "<oid>(scripts=<...> objvars=<...>)" for an object that carries something of the bridge's, else null. */
     private static String handbackEntry(obj_id o) throws InterruptedException
     {
-        if (!isIdValid(o))
+        if (!isIdValid(o) || !exists(o))
         {
             return null;
         }
@@ -887,24 +892,8 @@ public class gm_bridge_player extends script.base_script
         }
     }
 
-    /**
-     * One page of handback (bridge 10): what the bridge left on this character that the game saves with it and that
-     * would outlive the bridge's removal. The bridge's scripts on the character, the objvar "invulnerable" (act
-     * invulnerable; the game's own GM command sets the same), and every object of the inventory and the datapad
-     * (looked into to the bottom) carrying a script or an objvar root of the bridge: a Chronicle holocron and its
-     * watcher, for one. from is the first object looked at, in the order inventory then datapad; a page looks at most
-     * at HANDBACK_MAX objects and lists at most HANDBACK_CHARS characters of items, and ends "from=<from> looked=<n>
-     * more=<0|1>" (more[0]; looked[0] the number looked at); with more=1 the next page is from=<from + n>.
-     * Read: "handback <Name>: scripts=<...> objvars=<invulnerable|none> items=<...|none> from= looked= more=".
-     * Clean (swg-gamemaster#566): the same objects are cleaned as they are listed (scrub), and the answer, in the same
-     * form, says what was removed: "handback <Name> removed: scripts=<...> objvars=none items=<...|none> from= looked=
-     * more= then=<none|what is still there on this page> kept=<invulnerable|none>". The character's own scripts of
-     * the bridge are removed on the page that ends the list (more=0), the observer itself by the caller once the
-     * answer is written; the objvar invulnerable is kept (it may be the game's own GM command's), and named in kept.
-     * The character's script variables of the bridge (interests, a Chronicle draft, a survey's type, the NewsNet
-     * stamps heard) go too: they are memory only.
-     */
-    private static String handbackPage(obj_id self, int from, boolean clean, boolean[] more, int[] seen) throws InterruptedException
+    /** Every object of the character's inventory and datapad, looked into to the bottom, the inventory's first. */
+    private static obj_id[] carried(obj_id self) throws InterruptedException
     {
         List<obj_id> all = new ArrayList<>();
         for (obj_id container : new obj_id[] { utils.getInventoryContainer(self), utils.getPlayerDatapad(self) })
@@ -912,62 +901,47 @@ public class gm_bridge_player extends script.base_script
             obj_id[] inside = isIdValid(container) ? utils.getContents(container, true) : null;
             all.addAll(java.util.Arrays.asList(inside == null ? new obj_id[0] : inside));
         }
+        return all.toArray(new obj_id[0]);
+    }
+
+    /**
+     * One page of "handback" (read, bridge 10): what the bridge left on this character that the game saves with it and
+     * that would outlive the bridge's removal. The bridge's scripts on the character, the objvar "invulnerable" (act
+     * invulnerable; the game's own GM command sets the same), and every object of the inventory and the datapad
+     * (looked into to the bottom) carrying a script or an objvar root of the bridge: a Chronicle holocron and its
+     * watcher, for one. from is the first object looked at, in the order inventory then datapad; a page looks at most
+     * at HANDBACK_MAX objects and lists at most HANDBACK_CHARS characters of items:
+     * "handback <Name>: scripts=<...> objvars=<invulnerable|none> items=<...|none> from=<from> looked=<n> more=<0|1>";
+     * with more=1 the next page is from=<from + n>. Read only.
+     */
+    private static String handbackPage(obj_id self, int from) throws InterruptedException
+    {
+        obj_id[] all = carried(self);
         StringBuilder items = new StringBuilder();
-        StringBuilder then = new StringBuilder();
         int looked = 0;
-        for (int i = from; i < all.size() && looked < HANDBACK_MAX; ++i)
+        for (int i = from; i < all.length && looked < HANDBACK_MAX; ++i)
         {
-            obj_id o = all.get(i);
-            String entry = handbackEntry(o);
+            String entry = handbackEntry(all[i]);
             if (entry != null && items.length() + entry.length() + 1 > HANDBACK_CHARS)
             {
                 break; // it is the first of the next page
             }
             ++looked;
-            if (entry == null)
+            if (entry != null)
             {
-                continue;
-            }
-            items.append(items.length() == 0 ? "" : ",").append(entry);
-            if (clean)
-            {
-                scrub(o);
-                String left = handbackEntry(o);
-                if (left != null)
-                {
-                    then.append(then.length() == 0 ? "" : ",").append(left);
-                }
+                items.append(items.length() == 0 ? "" : ",").append(entry);
             }
         }
-        more[0] = from + looked < all.size();
-        seen[0] = looked;
-        String scripts = bridgeScripts(self);
-        if (clean)
-        {
-            if (more[0])
-            {
-                scripts = "none"; // the character's own come with the last page
-            }
-            else
-            {
-                scrub(self); // scripts of the bridge other than the observer; the bridge's objvar roots (none are written on a character)
-                utils.removeScriptVarTree(self, INTEREST);
-                utils.removeScriptVarTree(self, CHRONICLE);
-                utils.removeScriptVar(self, SURVEY_VAR);
-                utils.removeScriptVar(self, gm_news.VAR_HEARD);
-            }
-        }
-        String invulnerable = hasObjVar(self, "invulnerable") ? "invulnerable" : "none";
-        return "handback " + getPlayerName(self) + (clean ? " removed" : "") + ": scripts=" + scripts + " objvars=" + (clean ? "none" : invulnerable)
-                + " items=" + (items.length() == 0 ? "none" : items.toString()) + " from=" + from + " looked=" + looked + " more=" + (more[0] ? "1" : "0")
-                + (clean ? " then=" + (then.length() == 0 ? "none" : then.toString()) + " kept=" + invulnerable : "");
+        return "handback " + getPlayerName(self) + ": scripts=" + bridgeScripts(self) + " objvars=" + (hasObjVar(self, "invulnerable") ? "invulnerable" : "none")
+                + " items=" + (items.length() == 0 ? "none" : items.toString()) + " from=" + from + " looked=" + looked + " more=" + (from + looked < all.length ? "1" : "0");
     }
 
     /**
-     * handback (bridge 10): action read (or none) or clean, and from (a page, default 0). See handbackPage. A clean
-     * page that ends the list sets detach[0]: the caller detaches the observer once the result is written.
+     * handback with a player (bridge 10): action read (or none), with from (a page, default 0), answers handbackPage
+     * at once; action clean starts a clean job for this character (startClean), refused with from, and its result is
+     * written when the job ends (detail[0] stays null: gmBridgeDo writes nothing then).
      */
-    private static boolean doHandback(obj_id self, dictionary p, String[] detail, boolean[] detach) throws InterruptedException
+    private static boolean doHandback(obj_id self, dictionary p, String[] detail, String id) throws InterruptedException
     {
         String action = gm_bridge_lib.str(p, "action");
         if (!action.isEmpty() && !action.equals("read") && !action.equals("clean"))
@@ -975,57 +949,225 @@ public class gm_bridge_player extends script.base_script
             detail[0] = "action: read or clean (resume has no player)";
             return false;
         }
+        if (action.equals("clean"))
+        {
+            if (!gm_bridge_lib.str(p, "from").isEmpty())
+            {
+                detail[0] = "from: not with action=clean (a clean starts at the first object and keeps its own place)";
+                return false;
+            }
+            startClean(self, "request", id, "", 0.0f);
+            detail[0] = null;
+            return true;
+        }
         if (!wholeNumbers(p, detail, "from"))
         {
             return false;
         }
-        int from = gm_bridge_lib.num(p, "from", 0, 0, 1000000);
-        boolean[] more = new boolean[1];
-        boolean clean = action.equals("clean");
-        detail[0] = handbackPage(self, from, clean, more, new int[1]);
-        detach[0] = clean && !more[0];
+        detail[0] = handbackPage(self, gm_bridge_lib.num(p, "from", 0, 0, 1000000));
         return true;
     }
 
     /**
-     * Clean the whole character, page by page, write a "handback" event for each page that removed something, then
-     * detach the observer (bridge 10, swg-gamemaster#566): for "handback action=clean" without a player (how=planet,
-     * gmHandbackClean) and at a login in handback mode (how=login). fresh: base_player has just attached the observer
-     * at this login, so it is not counted as found. The event is written with or without the lease: it is the record
-     * of a removal, not an observation.
+     * Start a clean job for this character (bridge 10, swg-gamemaster#566): "handback action=clean" with a player
+     * (how=request), handback mode's job for each character of the game server (how=planet, gmHandbackClean), and the
+     * job queued at a login in handback mode (how=login). The job's stamp is kept on the character (HANDBACK_JOB); a
+     * newer job replaces it, and the older one does nothing more. mode: the handback mode's id the job belongs to, or ""
+     * for a request; a job of a mode that is not the live one when a step runs does nothing more. The work is done by
+     * gmHandbackStep, HANDBACK_STEP objects a message, never in the handler that starts it.
      */
-    private static void handBack(obj_id self, String how, String id, boolean fresh) throws InterruptedException
+    private static void startClean(obj_id self, String how, String id, String mode, float delay) throws InterruptedException
     {
-        boolean[] more = new boolean[1];
-        int[] seen = new int[1];
-        int from = 0;
-        do
-        {
-            String page = handbackPage(self, from, true, more, seen);
-            boolean found = !page.contains(" items=none ") || (!fresh && !more[0]);
-            if (found)
-            {
-                gm_bridge_lib.writeEvent("handback", ",\"id\":" + gm_bridge_lib.json(id) + ",\"player\":" + gm_bridge_lib.json(getPlayerName(self))
-                        + ",\"oid\":" + gm_bridge_lib.json(gm_bridge_lib.oidString(self)) + ",\"how\":" + gm_bridge_lib.json(how) + ",\"detail\":" + gm_bridge_lib.json(page));
-            }
-            if (seen[0] == 0)
-            {
-                break;
-            }
-            from += seen[0];
-        }
-        while (more[0]);
-        detachScript(self, OBSERVER);
+        String job = how + ":" + id + ":" + System.nanoTime();
+        utils.setScriptVar(self, HANDBACK_JOB, job);
+        utils.removeScriptVar(self, HANDBACK_ITEMS);
+        dictionary d = new dictionary();
+        d.put("job", job);
+        d.put("how", how);
+        d.put("id", id);
+        d.put("mode", mode);
+        d.put("phase", "clean");
+        d.put("at", 0);
+        d.put("cleaned", 0);
+        d.put("looked", 0);
+        d.put("checked", 0);
+        d.put("left", "");
+        d.put("more", 0);
+        messageTo(self, "gmHandbackStep", d, delay, false);
     }
 
-    /** handback action=clean without a player (gm.gm_bridge, messageToPlayersOnPlanet): this character, now. */
+    /**
+     * One step of a clean job. The job always starts at the first object: in the phase "clean" it takes the list of
+     * objects once (carried, kept in HANDBACK_ITEMS) and scrubs each that carries something of the bridge's,
+     * HANDBACK_STEP of them a step; after the last it cleans the character itself (the bridge's scripts other than the
+     * observer, its objvar roots, its script variables: interests, a Chronicle draft, a survey's type, the NewsNet
+     * stamps heard). Then the phase "verify" takes the list again, fresh, and reads every object and the character once
+     * more, so an object moved or added between steps is seen. Only when that read finds nothing is the observer
+     * detached, and only when the game says it went is the job reported complete; otherwise the job reports what is
+     * left and the observer stays. The answer, a result for a request and a "handback" event otherwise:
+     * "handback <Name> cleaned: items=<objects cleaned> looked=<n> checked=<n> kept=<invulnerable|none>
+     * left=<none|<oid>(scripts=<...> objvars=<...>),...> observer=<detached|stays>", ok only with left=none and
+     * observer=detached. The objvar invulnerable is kept (the game's own GM command sets it too) and named in kept.
+     */
+    public int gmHandbackStep(obj_id self, dictionary params) throws InterruptedException
+    {
+        String job = params.getString("job");
+        String how = params.getString("how");
+        String id = params.getString("id");
+        String mode = params.getString("mode");
+        if (job == null || !job.equals(utils.getStringScriptVar(self, HANDBACK_JOB)))
+        {
+            if ("request".equals(how))
+            {
+                gm_bridge_lib.writeResult(id, false, getPlayerName(self), "handback " + getPlayerName(self) + " stopped: a newer clean of this character took over after "
+                        + params.getInt("cleaned") + " objects cleaned; the newer one answers", null);
+            }
+            return SCRIPT_CONTINUE;
+        }
+        if (mode != null && !mode.isEmpty() && !mode.equals(gm_bridge_lib.handbackModeId()))
+        {
+            endClean(self); // handback mode was resumed, or a newer clean of the game server began: this job does nothing more
+            return SCRIPT_CONTINUE;
+        }
+        if (!gm_bridge_lib.present(self, true))
+        {
+            endClean(self);
+            finishClean(self, how, id, false, "handback " + getPlayerName(self) + " stopped: the player is no longer connected and in the world here, after "
+                    + params.getInt("cleaned") + " objects cleaned; the observer stays");
+            return SCRIPT_CONTINUE;
+        }
+        boolean clean = "clean".equals(params.getString("phase"));
+        obj_id[] items = utils.hasScriptVar(self, HANDBACK_ITEMS) ? utils.getObjIdArrayScriptVar(self, HANDBACK_ITEMS) : null;
+        if (items == null)
+        {
+            items = carried(self); // once for each phase
+            utils.setScriptVar(self, HANDBACK_ITEMS, items);
+        }
+        int at = params.getInt("at");
+        int end = Math.min(items.length, at + HANDBACK_STEP);
+        for (int i = at; i < end; ++i)
+        {
+            if (handbackEntry(items[i]) == null)
+            {
+                continue;
+            }
+            if (clean)
+            {
+                scrub(items[i]);
+                params.put("cleaned", params.getInt("cleaned") + 1);
+            }
+            else
+            {
+                noteLeft(params, handbackEntry(items[i]));
+            }
+        }
+        params.put(clean ? "looked" : "checked", params.getInt(clean ? "looked" : "checked") + (end - at));
+        if (end < items.length)
+        {
+            params.put("at", end);
+            messageTo(self, "gmHandbackStep", params, 0.0f, false);
+            return SCRIPT_CONTINUE;
+        }
+        utils.removeScriptVar(self, HANDBACK_ITEMS);
+        if (clean)
+        {
+            scrub(self);
+            utils.removeScriptVarTree(self, INTEREST);
+            utils.removeScriptVarTree(self, CHRONICLE);
+            utils.removeScriptVar(self, SURVEY_VAR);
+            utils.removeScriptVar(self, gm_news.VAR_HEARD);
+            params.put("phase", "verify");
+            params.put("at", 0);
+            messageTo(self, "gmHandbackStep", params, 0.0f, false);
+            return SCRIPT_CONTINUE;
+        }
+        // the verify's last step: the character itself, then the observer only if nothing is left
+        List<String> mine = new ArrayList<>();
+        for (String s : gm_bridge_lib.BRIDGE_SCRIPTS)
+        {
+            if (!s.equals(OBSERVER) && hasScript(self, s))
+            {
+                mine.add(s);
+            }
+        }
+        String scripts = String.join("+", mine);
+        String objvars = bridgeObjVars(self);
+        if (!scripts.isEmpty() || !objvars.equals("none"))
+        {
+            noteLeft(params, gm_bridge_lib.oidString(self) + "(scripts=" + (scripts.isEmpty() ? "none" : scripts) + " objvars=" + objvars + ")");
+        }
+        String left = params.getString("left");
+        boolean nothingLeft = left == null || left.isEmpty();
+        boolean detached = false;
+        endClean(self);
+        if (nothingLeft)
+        {
+            detached = detachScript(self, OBSERVER) && !hasScript(self, OBSERVER);
+        }
+        String detail = "handback " + getPlayerName(self) + " cleaned: items=" + params.getInt("cleaned") + " looked=" + params.getInt("looked") + " checked=" + params.getInt("checked")
+                + " kept=" + (hasObjVar(self, "invulnerable") ? "invulnerable" : "none") + " left=" + (nothingLeft ? "none" : left + (params.getInt("more") > 0 ? " (+" + params.getInt("more") + " more)" : ""))
+                + " observer=" + (detached ? "detached" : "stays");
+        finishClean(self, how, id, nothingLeft && detached, detail);
+        return SCRIPT_CONTINUE;
+    }
+
+    /** Add what the verify found still there to the job's left (at most HANDBACK_CHARS characters, the rest counted in more). */
+    private static void noteLeft(dictionary params, String entry)
+    {
+        String left = params.getString("left");
+        left = left == null ? "" : left;
+        if (left.length() + entry.length() + 1 > HANDBACK_CHARS)
+        {
+            params.put("more", params.getInt("more") + 1);
+            return;
+        }
+        params.put("left", left.isEmpty() ? entry : left + "," + entry);
+    }
+
+    /** The job's script variables go: the job is over (or replaced, or stopped). */
+    private static void endClean(obj_id self) throws InterruptedException
+    {
+        utils.removeScriptVar(self, HANDBACK_JOB);
+        utils.removeScriptVar(self, HANDBACK_ITEMS);
+    }
+
+    /**
+     * The end of a clean job: a request's result, or for a job of handback mode (how=planet or login) a "handback" event,
+     * written whatever the lease (it records a removal, not an observation):
+     * {"type":"handback","id":"<id of the clean, or ->","player":..,"oid":..,"how":"planet|login","ok":<bool>,"detail":..}.
+     */
+    private static void finishClean(obj_id self, String how, String id, boolean ok, String detail) throws InterruptedException
+    {
+        if ("request".equals(how))
+        {
+            gm_bridge_lib.writeResult(id, ok, getPlayerName(self), detail, null);
+            return;
+        }
+        gm_bridge_lib.writeEvent("handback", ",\"id\":" + gm_bridge_lib.json(id) + ",\"player\":" + gm_bridge_lib.json(getPlayerName(self))
+                + ",\"oid\":" + gm_bridge_lib.json(gm_bridge_lib.oidString(self)) + ",\"how\":" + gm_bridge_lib.json(how) + ",\"ok\":" + ok + ",\"detail\":" + gm_bridge_lib.json(detail));
+    }
+
+    /** handback action=clean without a player (gm.gm_bridge, one message for each character, stamped with the mode's id). */
     public int gmHandbackClean(obj_id self, dictionary params) throws InterruptedException
     {
-        if (gm_bridge_lib.present(self, true))
+        String mode = params == null ? null : params.getString("mode");
+        if (mode == null || mode.isEmpty() || !mode.equals(gm_bridge_lib.handbackModeId()) || !gm_bridge_lib.present(self, true))
         {
-            handBack(self, "planet", params == null || params.getString("id") == null ? "-" : params.getString("id"), false);
+            return SCRIPT_CONTINUE; // resumed, replaced by a newer clean, or the character is not here any more
         }
+        String id = params.getString("id");
+        startClean(self, "planet", id == null ? "-" : id, mode, 0.0f);
         return SCRIPT_CONTINUE;
+    }
+
+    /**
+     * At a login in handback mode (bridge 10): base_player.OnLogin has attached the observer again. The clean is queued
+     * as a message to self a second later, so it runs once the login and the attachment have finished, never inside
+     * OnAttach or OnLogin themselves.
+     */
+    private static void queueLoginClean(obj_id self) throws InterruptedException
+    {
+        startClean(self, "login", "-", gm_bridge_lib.handbackModeId(), 1.0f);
     }
 
     public int gmBridgeDo(obj_id self, dictionary p) throws InterruptedException
@@ -1033,7 +1175,6 @@ public class gm_bridge_player extends script.base_script
         String id = p.getString("id");
         String verb = gm_bridge_lib.str(p, "verb");
         String[] detail = new String[1];
-        boolean[] detach = new boolean[1];
         List<String> objects = new ArrayList<>();
         boolean hasObjects = verb.equals("grant") || verb.equals("spawn") || verb.equals("scene") || verb.equals("chronicle") || verb.equals("prop") || verb.equals("waypoint");
         if (!gm_bridge_lib.present(self, true))
@@ -1130,7 +1271,11 @@ public class gm_bridge_player extends script.base_script
                     ok = doEffect(self, p, detail);
                     break;
                 case "handback":
-                    ok = doHandback(self, p, detail, detach);
+                    ok = doHandback(self, p, detail, id);
+                    if (ok && detail[0] == null)
+                    {
+                        return SCRIPT_CONTINUE; // action=clean: the job writes the result when it ends
+                    }
                     break;
                 default:
                     ok = false;
@@ -1147,10 +1292,6 @@ public class gm_bridge_player extends script.base_script
             detail[0] = "exception: " + t;
         }
         gm_bridge_lib.writeResult(id, ok, getPlayerName(self), detail[0], hasObjects ? objects : null);
-        if (detach[0])
-        {
-            detachScript(self, OBSERVER); // handback action=clean: the observer goes last, once its answer is written
-        }
         return SCRIPT_CONTINUE;
     }
 
@@ -2386,8 +2527,8 @@ public class gm_bridge_player extends script.base_script
             detail[0] = payoutWhy;
             return false;
         }
-        boolean lootStock = gm_bridge_lib.str(p, "loot").equals("stock");
-        boolean xpStock = gm_bridge_lib.str(p, "xp").equals("stock");
+        boolean noLoot = gm_bridge_lib.noLoot(p);
+        boolean noXp = gm_bridge_lib.noXp(p);
         if (!gm_bridge_lib.leased())
         {
             detail[0] = gm_bridge_lib.NOT_LEASED + "; nothing placed";
@@ -2412,26 +2553,26 @@ public class gm_bridge_player extends script.base_script
             if (why != null)
             {
                 destroyObject(mob);
-                detail[0] = "spawned " + mobile + " x" + objects.size() + " of " + count + ": " + why + payoutTail(lootStock, xpStock, stock);
+                detail[0] = "spawned " + mobile + " x" + objects.size() + " of " + count + ": " + why + payoutTail(noLoot, noXp, stock);
                 return !objects.isEmpty();
             }
-            // bridge 10: the game's own marks of a creature that pays nothing, unless the call asked for the game's own
-            gm_bridge_lib.payout(mob, lootStock, xpStock);
-            if (lootStock)
+            // bridge 10: the game's own marks, as soon as it is made: no loot unless loot=stock, no experience with xp=none
+            gm_bridge_lib.payout(mob, noLoot, noXp);
+            if (!noLoot)
             {
                 stock.append(stock.length() == 0 ? "" : ",").append(gm_bridge_lib.stockLoot(mob));
             }
             objects.add(gm_bridge_lib.oidString(mob));
         }
         detail[0] = "spawned " + mobile + " x" + objects.size() + (objects.size() < count ? " of " + count + " (unknown mobile or create failed)" : "")
-                + (level > 0 ? " level " + level : "") + (indoors ? " (indoors, no scatter)" : "") + payoutTail(lootStock, xpStock, stock);
+                + (level > 0 ? " level " + level : "") + (indoors ? " (indoors, no scatter)" : "") + payoutTail(noLoot, noXp, stock);
         return !objects.isEmpty();
     }
 
     /** The end of a spawn or scene answer (bridge 10): ";" and gm_bridge_lib.payoutWords, with loot=stock " stock=" and each creature's stockLoot. */
-    private static String payoutTail(boolean lootStock, boolean xpStock, StringBuilder stock)
+    private static String payoutTail(boolean noLoot, boolean noXp, StringBuilder stock)
     {
-        return ";" + gm_bridge_lib.payoutWords(lootStock, xpStock) + (lootStock ? " stock=" + (stock.length() == 0 ? "none" : stock.toString()) : "");
+        return ";" + gm_bridge_lib.payoutWords(noLoot, noXp) + (noLoot ? "" : " stock=" + (stock.length() == 0 ? "none" : stock.toString()));
     }
 
     /** Place an object for this player to find: gm.gm_prop reports the find and completes the chronicle task it belongs to. */
@@ -2497,7 +2638,7 @@ public class gm_bridge_player extends script.base_script
         if (!own.equals("none"))
         {
             destroyObject(made);
-            detail[0] = gm_bridge_lib.SCRIPTED_REFUSED + own + "; nothing placed";
+            detail[0] = gm_bridge_lib.scriptedRefusal(template, own);
             return false;
         }
         setName(made, name);
@@ -2565,8 +2706,8 @@ public class gm_bridge_player extends script.base_script
             detail[0] = payoutWhy;
             return false;
         }
-        boolean lootStock = gm_bridge_lib.str(p, "loot").equals("stock");
-        boolean xpStock = gm_bridge_lib.str(p, "xp").equals("stock");
+        boolean noLoot = gm_bridge_lib.noLoot(p);
+        boolean noXp = gm_bridge_lib.noXp(p);
         if (!gm_bridge_lib.leased())
         {
             detail[0] = gm_bridge_lib.NOT_LEASED + "; nothing placed";
@@ -2591,12 +2732,12 @@ public class gm_bridge_player extends script.base_script
             if (why != null)
             {
                 destroyObject(mob);
-                detail[0] = "scene " + scene + ": " + mobile + " x" + objects.size() + " of " + count + ": " + why + payoutTail(lootStock, xpStock, stock);
+                detail[0] = "scene " + scene + ": " + mobile + " x" + objects.size() + " of " + count + ": " + why + payoutTail(noLoot, noXp, stock);
                 return !objects.isEmpty();
             }
-            // bridge 10: the game's own marks of a creature that pays nothing, unless the call asked for the game's own
-            gm_bridge_lib.payout(mob, lootStock, xpStock);
-            if (lootStock)
+            // bridge 10: the game's own marks, as soon as it is made: no loot unless loot=stock, no experience with xp=none
+            gm_bridge_lib.payout(mob, noLoot, noXp);
+            if (!noLoot)
             {
                 stock.append(stock.length() == 0 ? "" : ",").append(gm_bridge_lib.stockLoot(mob));
             }
@@ -2621,7 +2762,7 @@ public class gm_bridge_player extends script.base_script
         }
         detail[0] = "scene " + scene + ": " + mobile + " x" + objects.size() + (objects.size() < count ? " of " + count + " (unknown mobile or create failed)" : "")
                 + ", level " + level + (toughness.isEmpty() ? "" : " " + toughness) + (hold ? ", holding (cannot be attacked until told to attack)" : "") + ", gone in " + minutes + " min"
-                + payoutTail(lootStock, xpStock, stock);
+                + payoutTail(noLoot, noXp, stock);
         return !objects.isEmpty();
     }
 

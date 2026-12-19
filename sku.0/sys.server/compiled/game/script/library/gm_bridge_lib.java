@@ -318,51 +318,69 @@ public class gm_bridge_lib extends script.base_script
     }
 
     /**
-     * What a creature the bridge places pays when it is killed (bridge 10, swg-gamemaster#566): nothing, unless the
-     * call asks for the game's own. Both marks are the game's own, set as objvars at creation and read at the death:
-     * NO_LOOT (atmospheric_npc_targets.NO_LOOT) stops ai.ai aiCorpsePrepared before any loot is added (credits, items,
-     * collection, rare, Chronicles and card drops), and corpse.hasLootPermissions and corpse.harvestCreatureCorpse
-     * refuse the corpse; ZERO_XP is read by xp.assessCombatResults, which then grants no combat experience (and with it
-     * no war points of the kill), as for the game's tutorial droids (creatures.tab). The quest credit of the kill
-     * (xp.grantQuestKillCredit) is granted before that check and stays.
+     * What a creature the bridge places pays when it is killed (bridge 10, swg-gamemaster#566). Both marks are the
+     * game's own objvars, set when the creature is made and read at its death.
+     * Loot: none by default, the game's own with loot=stock. NO_LOOT (atmospheric_npc_targets.NO_LOOT) stops ai.ai
+     * aiCorpsePrepared before anything is added to the corpse (credits, items, the collection item, the rare chest,
+     * Chronicles loot, cards), and corpse.hasLootPermissions and corpse.harvestCreatureCorpse refuse the corpse. It does
+     * not stop what the kill itself gives: kill collections, badges and quest counters reached through
+     * receiveCreditForKill (xp.grantQuestKillCredit), and whatever a creature template's own death script awards.
+     * Experience: the game's own by default; none with xp=none. ZERO_XP is read by xp.assessCombatResults, which then
+     * grants no combat experience, and with it no ground war points, no faction or standing change, no beast experience
+     * and no harvest-droid registration of the kill; atmospheric_npc_targets refuses the creature as an atmospheric
+     * flight target and atmospheric_base_turret gives no Restuss turret credit for it.
      */
     public static final String NO_LOOT = atmospheric_npc_targets.NO_LOOT;
     public static final String ZERO_XP = "combat.zeroXP";
-    /** Objvars on a world keeper or a lair: 1 when the call asked for the game's own loot (loot=stock) or experience (xp=stock). */
-    public static final String PAYOUT_LOOT = "gm_payout.loot";
-    public static final String PAYOUT_XP = "gm_payout.xp";
+    /** Objvars on a world keeper or a lair: 1 when what it makes gives no loot (the default), no experience (xp=none). */
+    public static final String PAYOUT_NO_LOOT = "gm_payout.noLoot";
+    public static final String PAYOUT_NO_XP = "gm_payout.noXp";
 
-    /** loot and xp of a call that places creatures: "stock" or absent. Null when both are fine, else the refusal. */
+    /** loot (none or stock) and xp (stock or none) of a call that places creatures. Null when both are fine, else the refusal. */
     public static String payoutRefusal(dictionary d)
     {
-        for (String key : new String[] { "loot", "xp" })
+        String loot = str(d, "loot");
+        if (!loot.isEmpty() && !loot.equals("none") && !loot.equals("stock"))
         {
-            String v = str(d, key);
-            if (!v.isEmpty() && !v.equals("stock"))
-            {
-                return key + ": stock, or leave it out";
-            }
+            return "loot: none (the default) or stock";
+        }
+        String xp = str(d, "xp");
+        if (!xp.isEmpty() && !xp.equals("stock") && !xp.equals("none"))
+        {
+            return "xp: stock (the default) or none";
         }
         return null;
     }
 
-    /** Mark a creature the bridge placed: it gives no loot unless lootStock, no experience unless xpStock. */
-    public static void payout(obj_id mob, boolean lootStock, boolean xpStock) throws InterruptedException
+    /** Whether the call's creatures give no loot: unless loot=stock. */
+    public static boolean noLoot(dictionary d)
     {
-        if (!lootStock && !hasObjVar(mob, NO_LOOT))
+        return !str(d, "loot").equals("stock");
+    }
+
+    /** Whether the call's creatures give no experience: only with xp=none. */
+    public static boolean noXp(dictionary d)
+    {
+        return str(d, "xp").equals("none");
+    }
+
+    /** Mark a creature the bridge placed, as soon as it is made: no loot when noLoot, no experience when noXp. */
+    public static void payout(obj_id mob, boolean noLoot, boolean noXp) throws InterruptedException
+    {
+        if (noLoot && !hasObjVar(mob, NO_LOOT))
         {
             setObjVar(mob, NO_LOOT, 1);
         }
-        if (!xpStock && !hasObjVar(mob, ZERO_XP))
+        if (noXp && !hasObjVar(mob, ZERO_XP))
         {
             setObjVar(mob, ZERO_XP, 1);
         }
     }
 
     /** " loot=<none|stock> xp=<none|stock>", as the answers write it. */
-    public static String payoutWords(boolean lootStock, boolean xpStock)
+    public static String payoutWords(boolean noLoot, boolean noXp)
     {
-        return " loot=" + (lootStock ? "stock" : "none") + " xp=" + (xpStock ? "stock" : "none");
+        return " loot=" + (noLoot ? "none" : "stock") + " xp=" + (noXp ? "none" : "stock");
     }
 
     /**
@@ -405,13 +423,6 @@ public class gm_bridge_lib extends script.base_script
                 + " level=" + getIntObjVar(mob, "intCombatDifficulty") + " cash=" + lo + "-" + hi + ")";
     }
 
-    /**
-     * The refusal of a template that has scripts of its own, for "world" (kind=object) and "prop" without scripts=keep
-     * (bridge 10, swg-gamemaster#566), followed by those scripts. No native reads a template's scripts, so the object is
-     * created, its script list read, and the object destroyed again: its template's OnAttach and OnInitialize have run.
-     */
-    public static final String SCRIPTED_REFUSED = "template: it works through scripts of its own, placed only with scripts=keep: ";
-
     /** The scripts on an object, "+"-separated without the "script." prefix, or "none"; at most 200 characters. */
     public static String ownScripts(obj_id o) throws InterruptedException
     {
@@ -427,25 +438,55 @@ public class gm_bridge_lib extends script.base_script
         return sb.length() == 0 ? "none" : sb.length() > 200 ? sb.substring(0, 200) + "..." : sb.toString();
     }
 
+    /**
+     * The refusal of a template that has scripts of its own, for "world" (kind=object) and "prop" without scripts=keep
+     * (bridge 10, swg-gamemaster#566), after the object was destroyed again. No Java native reads a template's scripts
+     * before it is made, so the object was created, its script list read and the object destroyed: the template's
+     * OnAttach and OnInitialize ran, and whatever they made (another object, a map location) is not the bridge's and is
+     * not tracked. The service reads the template's scripts before it sends, so this is the second check. One line
+     * naming the template goes to the game server's log.
+     */
+    public static String scriptedRefusal(String template, String own)
+    {
+        System.err.println("gm.gm_bridge: refused template " + template + ": its scripts " + own + " ran before it was removed (scripts=keep not given)");
+        return "template: it works through scripts of its own (" + own + "), which ran before it was removed; placed only with scripts=keep";
+    }
+
     /** Every script of the bridge, as attached ("gm.<name>"); handback lists and removes these and no other. */
     public static final String[] BRIDGE_SCRIPTS = { "gm.gm_bridge_player", "gm.gm_chronicle", "gm.gm_prop", "gm.gm_actor", "gm.gm_world", "gm.gm_lease", "gm.gm_news" };
 
     /**
      * Handback mode (bridge 10, swg-gamemaster#566): set by "handback action=clean" without a player, ended by
      * "handback action=resume". Kept like the lease, as a system property of this game server's Java VM, in memory
-     * only: a game server starts without it. While it is on, a character that logs in on this game server is cleaned
-     * (gm.gm_bridge_player: what handback lists is removed) and the observer detaches itself again.
+     * only: a game server starts without it, and no other game server sees it. Its value is the mode's id, a new one
+     * for each clean; every clean job the mode queues carries it and does nothing once it is not the live one (after
+     * resume, or a newer clean). While it is on, a character that logs in on this game server is cleaned
+     * (gm.gm_bridge_player) and the observer detaches itself again.
      */
     public static final String HANDBACK_PROPERTY = "gm.bridge.handback";
 
-    public static boolean handbackMode()
+    /** The live handback mode's id on this game server, or "" when the mode is off. */
+    public static String handbackModeId()
     {
-        return "1".equals(System.getProperty(HANDBACK_PROPERTY, "0"));
+        return System.getProperty(HANDBACK_PROPERTY, "");
     }
 
-    public static void setHandbackMode(boolean on)
+    public static boolean handbackMode()
     {
-        System.setProperty(HANDBACK_PROPERTY, on ? "1" : "0");
+        return !handbackModeId().isEmpty();
+    }
+
+    /** Turn handback mode on with a new id (returned), or off (null; returns ""). */
+    public static String setHandbackMode(String requestId)
+    {
+        if (requestId == null)
+        {
+            System.clearProperty(HANDBACK_PROPERTY);
+            return "";
+        }
+        String modeId = requestId + "." + System.currentTimeMillis();
+        System.setProperty(HANDBACK_PROPERTY, modeId);
+        return modeId;
     }
 
     /** The game's storyteller items; its immediate_effect rows are the effects the bridge plays (bridge 10). */

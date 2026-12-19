@@ -237,9 +237,10 @@ public class gm_bridge extends script.base_script
      * server's lease (see doLease), the most interests a character keeps, and whether the game refuses the
      * two names players tell (datatables/name/reserved.tab), read with the game's own name check;
      * "chroniclePerform=1 lootGrant=1": "chronicle" takes perform relics, which gm.gm_chronicle completes,
-     * and "grant" takes kind=loot; "payout=none": what spawn, scene, world (kind=npc) and lair place gives no loot
-     * and no experience unless the call says loot=stock or xp=stock; "handbackClean=1 handbackMode=<0/1>": handback
-     * takes action=clean and resume, and whether this game server is in handback mode.
+     * and "grant" takes kind=loot; "payout=loot:none,xp:stock": what spawn, scene, world (kind=npc) and lair place
+     * gives no loot unless the call says loot=stock, and the game's own experience unless it says xp=none;
+     * "handbackClean=1 handbackMode=<0/1>": handback takes action=clean and resume, and whether this game server
+     * is in handback mode.
      */
     private static String doHello(String id)
     {
@@ -258,7 +259,7 @@ public class gm_bridge extends script.base_script
                 + " builderCredits=" + (builderOn("creditsEnabled") ? "1" : "0")
                 + " " + leaseLine(false) + " interestCap=" + gm_bridge_player.INTEREST_MAX
                 + " reserved=gm:" + (isNameReserved("gm") ? "1" : "0") + ",support:" + (isNameReserved("support") ? "1" : "0")
-                + " chroniclePerform=1 lootGrant=1 payout=none handbackClean=1 handbackMode=" + (gm_bridge_lib.handbackMode() ? "1" : "0"));
+                + " chroniclePerform=1 lootGrant=1 payout=loot:none,xp:stock handbackClean=1 handbackMode=" + (gm_bridge_lib.handbackMode() ? "1" : "0"));
     }
 
     /** "lease=<0/1> leaseLeft=<s>", or with scene "lease=<0/1> left=<s> scene=<scene>": the clock read once. */
@@ -347,31 +348,49 @@ public class gm_bridge extends script.base_script
     }
 
     /**
-     * handback without a player (bridge 10), on the game server the line is sent to. No lease is needed.
+     * handback without a player (bridge 10), on the game server the line is sent to (game <pid>). No lease is needed.
      *   read (or no action): what the bridge changed that the game keeps for everyone, so its removal can be
      *          checked. The only such change is the login message (the objvar galaxyMessage on the Tatooine
      *          planet object, set by "motd"; the game's own /setLoginMessage sets the same, so it may not be the
      *          bridge's). Answers "motd=<0/1> mode=<0/1> scene=<scene>", mode being handback mode here. Read only.
-     *   clean: handback mode on for this game server (in memory: gm_bridge_lib.handbackMode), and every player
-     *          connected on its planet sent gmHandbackClean (messageToPlayersOnPlanet), which cleans the character
-     *          as "handback action=clean" does and writes a "handback" event; a character who logs in here while
-     *          the mode is on is cleaned the same way. Answers "mode=1 scene=<scene>".
-     *   resume: handback mode off for this game server; answers "mode=0 scene=<scene>".
+     *   clean: handback mode on for this game server only (in its memory: gm_bridge_lib.handbackModeId, a new id),
+     *          and a clean job queued for each character this game server is authoritative for (the players of
+     *          its world, getAllPlayers over the whole planet, each one present here), HANDBACK_BATCH a second:
+     *          the n-th character's job is sent n / HANDBACK_BATCH seconds later, stamped with the mode's id, and
+     *          does nothing if that is not the live mode's id when it runs. A character who logs in on this game
+     *          server while the mode is on is cleaned the same way. Answers "mode=1 queued=<n> scene=<scene>".
+     *   resume: handback mode off for this game server; the jobs still queued do nothing. Answers "mode=0 scene=<scene>".
      */
     private static String doHandbackHere(String id, dictionary q) throws InterruptedException
     {
         String action = gm_bridge_lib.str(q, "action");
-        if (action.equals("clean") || action.equals("resume"))
+        if (action.equals("resume"))
         {
-            boolean on = action.equals("clean");
-            gm_bridge_lib.setHandbackMode(on);
-            if (on)
+            gm_bridge_lib.setHandbackMode(null);
+            return ok(id, "mode=0 scene=" + getCurrentSceneName());
+        }
+        if (action.equals("clean"))
+        {
+            String mode = gm_bridge_lib.setHandbackMode(id);
+            String scene = getCurrentSceneName();
+            obj_id[] near = getAllPlayers(new location(0, 0, 0, scene), HANDBACK_REACH);
+            int queued = 0;
+            for (obj_id p : near == null ? new obj_id[0] : near)
             {
+                if (!gm_bridge_lib.present(p, true))
+                {
+                    continue; // only the characters this game server is authoritative for
+                }
                 dictionary d = new dictionary();
                 d.put("id", id);
-                messageToPlayersOnPlanet("gmHandbackClean", d, 0.0f, null, -1.0f, false);
+                d.put("mode", mode);
+                // remoteMessageTo, not messageTo: messageTo needs a self
+                if (remoteMessageTo(p, "gmHandbackClean", d.pack(), queued / HANDBACK_BATCH, false, null, null))
+                {
+                    ++queued;
+                }
             }
-            return ok(id, "mode=" + (on ? "1" : "0") + " scene=" + getCurrentSceneName());
+            return ok(id, "mode=1 queued=" + queued + " scene=" + scene);
         }
         if (!action.isEmpty() && !action.equals("read"))
         {
@@ -384,6 +403,11 @@ public class gm_bridge extends script.base_script
         }
         return ok(id, "motd=" + (hasObjVar(planet, MOTD_VAR) ? "1" : "0") + " mode=" + (gm_bridge_lib.handbackMode() ? "1" : "0") + " scene=" + getCurrentSceneName());
     }
+
+    /** handback action=clean without a player: at most this many characters' clean jobs start in one second. */
+    public static final int HANDBACK_BATCH = 10;
+    /** handback action=clean without a player: the radius from the planet's centre that covers all of it (metres). */
+    public static final float HANDBACK_REACH = 12000.0f;
 
     /** A row of the engine's table of map categories. The engine refuses an unknown one without a word. */
     private static boolean isMapCategory(String name)
@@ -1129,10 +1153,11 @@ public class gm_bridge extends script.base_script
      *          is not seen in the game: it spawns the characters and puts back the defeated.
      *          Bridge 10: an object whose template has scripts of its own (a terminal's menu, a
      *          bank) is destroyed again and refused unless scripts=keep, which keeps them; either
-     *          way the template's own OnAttach and OnInitialize have run inside createObject. The
-     *          characters of an npc change keep theirs, and give no loot and no experience unless
-     *          loot=stock or xp=stock (gm_bridge_lib.payout); the answer ends " loot=<none|stock>
-     *          xp=<none|stock>", and with loot=stock " stock=" and each character's gm_bridge_lib.stockLoot.
+     *          way the template's own OnAttach and OnInitialize have run inside createObject
+     *          (gm_bridge_lib.scriptedRefusal). The characters of an npc change keep theirs, give no
+     *          loot unless loot=stock and the game's experience unless xp=none (gm_bridge_lib.payout);
+     *          the answer ends " loot=<none|stock> xp=<none|stock>", and with loot=stock " stock=" and
+     *          each character's gm_bridge_lib.stockLoot.
      *   check: oids; answers "alive=<oid>,..." for those that are still there
      *   remove: oids; destroys those this verb placed (a keeper takes its characters with it, and
      *          a place the "map" verb hung on it leaves the map); answers "removed=<oid>,..."
@@ -1293,8 +1318,8 @@ public class gm_bridge extends script.base_script
         {
             return err(id, payoutWhy);
         }
-        boolean lootStock = gm_bridge_lib.str(q, "loot").equals("stock");
-        boolean xpStock = gm_bridge_lib.str(q, "xp").equals("stock");
+        boolean noLoot = gm_bridge_lib.noLoot(q);
+        boolean noXp = gm_bridge_lib.noXp(q);
         if (!gm_bridge_lib.leased())
         {
             return err(id, gm_bridge_lib.NOT_LEASED + "; nothing placed");
@@ -1324,7 +1349,7 @@ public class gm_bridge extends script.base_script
             if (!own.equals("none"))
             {
                 destroyObject(o);
-                return err(id, gm_bridge_lib.SCRIPTED_REFUSED + own + "; nothing placed");
+                return err(id, gm_bridge_lib.scriptedRefusal(template, own));
             }
             if (!name.isEmpty())
             {
@@ -1372,13 +1397,13 @@ public class gm_bridge extends script.base_script
             setObjVar(keeper, gm_world.VAR + ".attackable", gm_bridge_lib.str(q, "attackable").equals("1") ? 1 : 0);
             setObjVar(keeper, gm_world.VAR + ".wander", gm_bridge_lib.str(q, "wander").equals("1") ? 1 : 0);
             setObjVar(keeper, gm_world.VAR + ".listens", gm_bridge_lib.str(q, "listens").equals("1") ? 1 : 0);
-            if (lootStock)
+            if (noLoot)
             {
-                setObjVar(keeper, gm_bridge_lib.PAYOUT_LOOT, 1);
+                setObjVar(keeper, gm_bridge_lib.PAYOUT_NO_LOOT, 1);
             }
-            if (xpStock)
+            if (noXp)
             {
-                setObjVar(keeper, gm_bridge_lib.PAYOUT_XP, 1);
+                setObjVar(keeper, gm_bridge_lib.PAYOUT_NO_XP, 1);
             }
             // the keeper, and each character it spawns (with the keeper's stamp), go once their lease is not the live one
             String why = gm_bridge_lib.leasePlaced(keeper, null);
@@ -1395,7 +1420,7 @@ public class gm_bridge extends script.base_script
                 if (isIdValid(kid))
                 {
                     actors.append(actors.length() == 0 ? "" : ",").append(gm_bridge_lib.oidString(kid));
-                    if (lootStock)
+                    if (!noLoot)
                     {
                         stock.append(stock.length() == 0 ? "" : ",").append(gm_bridge_lib.stockLoot(kid));
                     }
@@ -1406,8 +1431,8 @@ public class gm_bridge extends script.base_script
                 destroyObject(keeper);
                 return err(id, "the character could not be created (unknown mobile?)");
             }
-            return ok(id, "objects=" + gm_bridge_lib.oidString(keeper) + " actors=" + actors + gm_bridge_lib.payoutWords(lootStock, xpStock)
-                    + (lootStock ? " stock=" + stock : ""));
+            return ok(id, "objects=" + gm_bridge_lib.oidString(keeper) + " actors=" + actors + gm_bridge_lib.payoutWords(noLoot, noXp)
+                    + (noLoot ? "" : " stock=" + stock));
         }
         else
         {
@@ -1502,6 +1527,8 @@ public class gm_bridge extends script.base_script
 
     /** The game's lair object (systems.spawning.spawn_base, createTemplate). */
     public static final String LAIR_TEMPLATE = "object/tangible/lair/npc_lair.iff";
+    /** The lair script of a lair this verb places (bridge 10): the game's systems.npc_lair.npc_lair with marks at creation. */
+    public static final String LAIR_SCRIPT = "gm.gm_lair";
 
     /**
      * One of the game's lairs, placed for everyone, with no player: it spawns the creatures of its
@@ -1509,9 +1536,10 @@ public class gm_bridge extends script.base_script
      * the request was sent to, which must be the one that runs the scene. Like "world", it is tagged
      * with WORLD_VAR and the change's id, and it is not saved: the caller places it again after a restart.
      *   place:  change, scene, x, z, lair (a table of datatables/npc_lair/), level (1 to 90), and from
-     *           bridge 10 loot and xp (stock, or left out); makes the calls the game's spawner makes and
-     *           answers "objects=<oid> loot=<none|stock> xp=<none|stock>". What the lair makes gives no loot
-     *           and no experience unless loot=stock or xp=stock: gm.gm_lease marks it (gmLeaseMark)
+     *           bridge 10 loot (none, the default, or stock) and xp (stock, the default, or none); makes the
+     *           calls the game's spawner makes and answers "objects=<oid> loot=<none|stock> xp=<none|stock>".
+     *           From bridge 10 the lair's script is gm.gm_lair (poi.script), the game's lair script that marks
+     *           each creature, its boss too, as it makes it, and stamps it with the lease
      *   check:  oids; answers "alive=<oid>,..." for the lairs this verb placed that are still there
      *   remove: oids; destroys those, and the lair's own script takes its creatures with it
      *           (theme_park.poi.poi_object, OnDestroy); answers "removed=<oid>,..."
@@ -1591,8 +1619,8 @@ public class gm_bridge extends script.base_script
         {
             return err(id, payoutWhy);
         }
-        boolean lootStock = gm_bridge_lib.str(q, "loot").equals("stock");
-        boolean xpStock = gm_bridge_lib.str(q, "xp").equals("stock");
+        boolean noLoot = gm_bridge_lib.noLoot(q);
+        boolean noXp = gm_bridge_lib.noXp(q);
         if (!gm_bridge_lib.leased())
         {
             return err(id, gm_bridge_lib.NOT_LEASED + "; nothing placed");
@@ -1610,20 +1638,23 @@ public class gm_bridge extends script.base_script
             destroyObject(lair);
             return err(id, why + "; nothing placed");
         }
-        if (lootStock)
+        if (noLoot)
         {
-            setObjVar(lair, gm_bridge_lib.PAYOUT_LOOT, 1);
+            setObjVar(lair, gm_bridge_lib.PAYOUT_NO_LOOT, 1);
         }
-        if (xpStock)
+        if (noXp)
         {
-            setObjVar(lair, gm_bridge_lib.PAYOUT_XP, 1);
+            setObjVar(lair, gm_bridge_lib.PAYOUT_NO_XP, 1);
         }
+        // bridge 10: the game's launcher (theme_park.poi.launch) attaches the script poi.script names; gm.gm_lair is the
+        // stock lair script that marks and stamps each creature, the boss too, as it makes it (no distance sweep)
+        setObjVar(lair, "poi.script", LAIR_SCRIPT);
         setObjVar(lair, "spawning.intDifficultyLevel", level);
         setObjVar(lair, "spawning.lairDifficulty", create.getLairDifficulty(Math.max(1, level - 5), level + 5, level));
         setObjVar(lair, "spawning.lairType", lairType);
         // remoteMessageTo, not messageTo: messageTo needs a self
         remoteMessageTo(lair, "handle_Spawn_Setup_Complete", null, 0, false, null, null);
-        return ok(id, "objects=" + gm_bridge_lib.oidString(lair) + gm_bridge_lib.payoutWords(lootStock, xpStock));
+        return ok(id, "objects=" + gm_bridge_lib.oidString(lair) + gm_bridge_lib.payoutWords(noLoot, noXp));
     }
 
     /** Runs on this game server. A player, building or structure is refused; the engine forwards the rest. */
