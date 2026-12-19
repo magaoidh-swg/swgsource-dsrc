@@ -168,8 +168,10 @@ public class gm_chronicle extends script.base_script
      * check reads the played time of the holocron, which is no player, so the time left never runs out;
      * and an outdoor start reads the name of no cell. This script runs before them (attached last, so
      * first in the object's script list, before and after a reload) and does the same work right for the
-     * quests the bridge starts, then returns SCRIPT_OVERRIDE so theirs does not run. The game's
-     * stopPerform still clears the two script variables, which ends a performance's claim here too.
+     * quests the bridge starts, then returns SCRIPT_OVERRIDE so theirs does not run. A
+     * CheckPerformanceComplete that is not one of this script's timers (they carry gmEnd) is left to the
+     * game: SCRIPT_CONTINUE. The game's stopPerform still clears the two script variables, which ends a
+     * performance's claim here too.
      */
 
     /** The scripts the game attaches while a character dances, plays music or juggles: perform types 1, 2, 3 (groundquests.PERFORM_*). */
@@ -257,11 +259,19 @@ public class gm_chronicle extends script.base_script
      * A perform task completes when its clock has run out by the player's played time, the task is still
      * open in the current phase, and the player is still giving that kind of performance in that cell. A
      * timer of an earlier start (the player stopped and began again) does nothing: the new start's timer decides.
+     * Only this script's timers are handled here (SCRIPT_OVERRIDE); one without gmEnd is the game's and goes on to
+     * the game's handler (SCRIPT_CONTINUE).
      */
     public int CheckPerformanceComplete(obj_id self, dictionary params) throws InterruptedException
     {
-        String phase = params == null ? null : params.getString("phaseString");
-        String task = params == null ? null : params.getString("taskString");
+        if (params == null || !params.containsKey("gmEnd"))
+        {
+            // not one of this script's timers (checkPerformLater): the game's own, left to the game's handler
+            lookSoon(self);
+            return SCRIPT_CONTINUE;
+        }
+        String phase = params.getString("phaseString");
+        String task = params.getString("taskString");
         if (phase == null || task == null || !phase.equals(pgc_quests.getActivePhaseObjVarString(self)) || pgc_quests.isTaskComplete(self, phase, task)
                 || !pgc_quests.SAGA_PERFORM.equals(pgc_quests.getActiveTaskTaskType(self, phase, task)))
         {

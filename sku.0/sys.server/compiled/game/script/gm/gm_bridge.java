@@ -1363,14 +1363,25 @@ public class gm_bridge extends script.base_script
         return ok(id, "objects=" + String.join(",", made));
     }
 
-    /** The most objects one "world action=read" answers for: an answer is one line, cut at 1,500 characters. */
+    /** The most objects one "world action=read" answers for. */
     public static final int READ_MAX = 3;
+    /**
+     * The most characters of a read answer after "OK <id> ": the bridge cuts it there (oneLine). The console
+     * itself cuts no reply (the game carries it as a string with a 32-bit length: CentralConnection,
+     * ConGenericMessage), so this bound is the bridge's own. READ_MAX entries never reach it: each word is cut
+     * to READ_WORD characters, a template to READ_TEMPLATE, so an entry is at most 519 characters.
+     */
+    public static final int READ_CHARS = 1800;
+    private static final int READ_WORD = 64;
+    private static final int READ_TEMPLATE = 200;
 
     /**
-     * Where objects are, on this game server (bridge 10). Read only: no lease, no player, any game server.
-     * oids: 1 to READ_MAX object ids, separated by commas. Answers "scene=<scene> read=<n>", then for
-     * each id in the order asked " | oid=<id> here=0" when this game server does not hold it (no such
-     * object, or one another game server is authoritative for), else " | oid=<id> here=1 in=<the cell or
+     * Where objects the bridge placed are, on this game server (bridge 10). Read only: no lease, no player,
+     * any game server. oids: 1 to READ_MAX object ids, separated by commas. Answers "scene=<scene>
+     * read=<n>", then for each id in the order asked " | oid=<id> here=0" when this game server holds no
+     * object of the bridge's by that id (no such object, one another game server is authoritative for, or
+     * one the bridge did not place: it carries neither the lease stamp gm_lease.id nor a gm_world tag, as
+     * a player, a player's item or any object of the game's own), else " | oid=<id> here=1 in=<the cell or
      * container holding it, 0 in the world> cell=<the name of the cell it is in, or none> x=<x> y=<y>
      * z=<z> (its position in the world, whole metres) template=<template> change=<its gm_world tag, or
      * none> lease=<the id of the lease it was placed under (gm_lease.id), or none>".
@@ -1408,7 +1419,8 @@ public class gm_bridge extends script.base_script
         for (obj_id o : asked)
         {
             out.append(" | oid=").append(gm_bridge_lib.oidString(o));
-            if (!isIdValid(o) || !exists(o) || !o.isAuthoritative())
+            // only what the bridge placed: anything else answers exactly as an object that is not here
+            if (!isIdValid(o) || !exists(o) || !o.isAuthoritative() || (!hasObjVar(o, gm_bridge_lib.LEASE_STAMP) && !hasObjVar(o, WORLD_VAR)))
             {
                 out.append(" here=0");
                 continue;
@@ -1417,21 +1429,22 @@ public class gm_bridge extends script.base_script
             location world = getWorldLocation(o);
             String cell = here != null && isIdValid(here.cell) ? getCellName(here.cell) : null;
             out.append(" here=1 in=").append(gm_bridge_lib.oidString(isIdValid(getContainedBy(o)) ? getContainedBy(o) : null))
-                    .append(" cell=").append(readToken(cell))
+                    .append(" cell=").append(readToken(cell, READ_WORD))
                     .append(" x=").append(world == null ? 0 : Math.round(world.x))
                     .append(" y=").append(world == null ? 0 : Math.round(world.y))
                     .append(" z=").append(world == null ? 0 : Math.round(world.z))
-                    .append(" template=").append(readToken(getTemplateName(o)))
-                    .append(" change=").append(readToken(hasObjVar(o, WORLD_VAR) ? getStringObjVar(o, WORLD_VAR) : null))
-                    .append(" lease=").append(readToken(hasObjVar(o, gm_bridge_lib.LEASE_STAMP) ? getStringObjVar(o, gm_bridge_lib.LEASE_STAMP) : null));
+                    .append(" template=").append(readToken(getTemplateName(o), READ_TEMPLATE))
+                    .append(" change=").append(readToken(hasObjVar(o, WORLD_VAR) ? getStringObjVar(o, WORLD_VAR) : null, READ_WORD))
+                    .append(" lease=").append(readToken(hasObjVar(o, gm_bridge_lib.LEASE_STAMP) ? getStringObjVar(o, gm_bridge_lib.LEASE_STAMP) : null, READ_WORD));
         }
-        return ok(id, out.toString());
+        return ok(id, oneLine(out.toString(), READ_CHARS));
     }
 
-    /** One word of a read answer: "none" for nothing, no space or bar inside. */
-    private static String readToken(String s)
+    /** One word of a read answer: "none" for nothing, no space or bar inside, at most max characters. */
+    private static String readToken(String s, int max)
     {
-        return s == null || s.isEmpty() ? "none" : s.replaceAll("[\\s|]", "_");
+        String word = s == null || s.isEmpty() ? "none" : s.replaceAll("[\\s|]", "_");
+        return word.length() > max ? word.substring(0, max) : word;
     }
 
     /** The game's lair object (systems.spawning.spawn_base, createTemplate). */
