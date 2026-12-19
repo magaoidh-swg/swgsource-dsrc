@@ -39,9 +39,13 @@ public class gm_chronicle extends script.base_script
         gm_bridge_lib.writeEvent("chronicle", sb.toString());
     }
 
+    /** A look in a moment; bridge 10: none is queued without the lease (the first look with one reports what changed). */
     private static void lookSoon(obj_id self) throws InterruptedException
     {
-        messageTo(self, "gmChronicleLook", null, LOOK_DELAY, false);
+        if (gm_bridge_lib.leased())
+        {
+            messageTo(self, "gmChronicleLook", null, LOOK_DELAY, false);
+        }
     }
 
     private static boolean inDevice(obj_id self) throws InterruptedException
@@ -153,6 +157,10 @@ public class gm_chronicle extends script.base_script
 
     public int ChroniclesMessageBoxCompleted(obj_id self, dictionary params) throws InterruptedException
     {
+        if (!gm_bridge_lib.leased())
+        {
+            return SCRIPT_CONTINUE; // bridge 10: without the lease nothing is read, logged or queued; the game's handler runs
+        }
         // runs before quest_holocron's handler (attached last), so the page's phase is still there (issue #313)
         int page = params.getInt("pageId");
         LIVE_LOG("gm_bridge", "ChroniclesMessageBoxCompleted page=" + page + " button=" + params.getString("buttonPressed")

@@ -119,6 +119,8 @@ public class gm_world extends script.base_script
                 return;
             }
             setObjVar(mob, gm_bridge.WORLD_VAR, change);
+            // bridge 10: no loot and no experience unless the world call asked for the game's own (gm_payout.*)
+            gm_bridge_lib.payout(mob, hasObjVar(self, gm_bridge_lib.PAYOUT_LOOT), hasObjVar(self, gm_bridge_lib.PAYOUT_XP));
             if (name != null && !name.isEmpty())
             {
                 setName(mob, pgc_quests.useFilteredQuestText(name));

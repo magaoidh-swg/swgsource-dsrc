@@ -33,8 +33,13 @@ public class gm_news extends script.base_script
     public static final String VAR_STAMP = "gm_news.stamp";
     /** Script variable on a terminal: the mark of the newest headline this terminal has shown. */
     public static final String VAR_SHOWN = "gm_news.shown";
-    /** Script variable on a player: the mark of the newest headline a terminal has called out to them (bridge 10). */
+    /**
+     * Script variable on a player (bridge 10): the stamps a terminal has called out to them or whose headline they read,
+     * oldest first, separated by commas (a stamp has none), at most HEARD_MAX: one heard on another planet is not
+     * called out again while it is still current. Memory only, gone with the session.
+     */
     public static final String VAR_HEARD = "gm_news.heard";
+    public static final int HEARD_MAX = 8;
     /** The terminal's call-out reaches players this near (a trigger volume of the terminal's own). */
     public static final String VOLUME = "gmNewsNear";
     public static final float NEAR_RANGE = 20.0f;
@@ -61,7 +66,7 @@ public class gm_news extends script.base_script
      */
     public int OnTriggerVolumeEntered(obj_id self, String volumeName, obj_id breacher) throws InterruptedException
     {
-        if (!VOLUME.equals(volumeName) || !gm_bridge_lib.present(breacher, false) || !gm_bridge_lib.leased())
+        if (!VOLUME.equals(volumeName) || !gm_bridge_lib.leased() || !gm_bridge_lib.present(breacher, false))
         {
             return SCRIPT_CONTINUE;
         }
@@ -71,14 +76,41 @@ public class gm_news extends script.base_script
             return SCRIPT_CONTINUE;
         }
         String stamp = utils.getStringScriptVar(planet, VAR_STAMP);
-        if (stamp == null || stamp.isEmpty() || stamp.equals(utils.getStringScriptVar(breacher, VAR_HEARD)))
+        if (stamp == null || stamp.isEmpty() || heard(breacher, stamp))
         {
             return SCRIPT_CONTINUE;
         }
-        utils.setScriptVar(breacher, VAR_HEARD, stamp);
+        hear(breacher, stamp);
         String title = utils.getStringScriptVar(planet, VAR_TITLE);
         sendSystemMessage(breacher, title == null || title.isEmpty() ? "NewsNet has a new headline." : "NewsNet: " + title, "");
         return SCRIPT_CONTINUE;
+    }
+
+    /** Whether the player has heard this stamp (VAR_HEARD). */
+    private static boolean heard(obj_id player, String stamp) throws InterruptedException
+    {
+        String kept = utils.getStringScriptVar(player, VAR_HEARD);
+        return kept != null && ("," + kept + ",").contains("," + stamp + ",");
+    }
+
+    /** Keep a stamp as heard: last in the list, the oldest dropped past HEARD_MAX. */
+    private static void hear(obj_id player, String stamp) throws InterruptedException
+    {
+        String kept = utils.getStringScriptVar(player, VAR_HEARD);
+        java.util.List<String> stamps = new java.util.ArrayList<>();
+        for (String one : kept == null || kept.isEmpty() ? new String[0] : kept.split(","))
+        {
+            if (!one.equals(stamp))
+            {
+                stamps.add(one);
+            }
+        }
+        stamps.add(stamp);
+        while (stamps.size() > HEARD_MAX)
+        {
+            stamps.remove(0);
+        }
+        utils.setScriptVar(player, VAR_HEARD, String.join(",", stamps));
     }
 
     /** Whether the planet (a valid object) has an edition whose time is not over at now (calendar seconds). */
@@ -101,9 +133,9 @@ public class gm_news extends script.base_script
             utils.setScriptVar(self, VAR_SHOWN, stamp);
         }
         // a player who read the headline needs no call-out for it
-        if (stamp != null)
+        if (stamp != null && !stamp.isEmpty() && !heard(player, stamp))
         {
-            utils.setScriptVar(player, VAR_HEARD, stamp);
+            hear(player, stamp);
         }
         // the game's own script would open a second window with its war headline
         return SCRIPT_OVERRIDE;

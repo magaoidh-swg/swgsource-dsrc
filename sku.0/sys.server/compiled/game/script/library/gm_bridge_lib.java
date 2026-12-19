@@ -317,6 +317,137 @@ public class gm_bridge_lib extends script.base_script
         return null;
     }
 
+    /**
+     * What a creature the bridge places pays when it is killed (bridge 10, swg-gamemaster#566): nothing, unless the
+     * call asks for the game's own. Both marks are the game's own, set as objvars at creation and read at the death:
+     * NO_LOOT (atmospheric_npc_targets.NO_LOOT) stops ai.ai aiCorpsePrepared before any loot is added (credits, items,
+     * collection, rare, Chronicles and card drops), and corpse.hasLootPermissions and corpse.harvestCreatureCorpse
+     * refuse the corpse; ZERO_XP is read by xp.assessCombatResults, which then grants no combat experience (and with it
+     * no war points of the kill), as for the game's tutorial droids (creatures.tab). The quest credit of the kill
+     * (xp.grantQuestKillCredit) is granted before that check and stays.
+     */
+    public static final String NO_LOOT = atmospheric_npc_targets.NO_LOOT;
+    public static final String ZERO_XP = "combat.zeroXP";
+    /** Objvars on a world keeper or a lair: 1 when the call asked for the game's own loot (loot=stock) or experience (xp=stock). */
+    public static final String PAYOUT_LOOT = "gm_payout.loot";
+    public static final String PAYOUT_XP = "gm_payout.xp";
+
+    /** loot and xp of a call that places creatures: "stock" or absent. Null when both are fine, else the refusal. */
+    public static String payoutRefusal(dictionary d)
+    {
+        for (String key : new String[] { "loot", "xp" })
+        {
+            String v = str(d, key);
+            if (!v.isEmpty() && !v.equals("stock"))
+            {
+                return key + ": stock, or leave it out";
+            }
+        }
+        return null;
+    }
+
+    /** Mark a creature the bridge placed: it gives no loot unless lootStock, no experience unless xpStock. */
+    public static void payout(obj_id mob, boolean lootStock, boolean xpStock) throws InterruptedException
+    {
+        if (!lootStock && !hasObjVar(mob, NO_LOOT))
+        {
+            setObjVar(mob, NO_LOOT, 1);
+        }
+        if (!xpStock && !hasObjVar(mob, ZERO_XP))
+        {
+            setObjVar(mob, ZERO_XP, 1);
+        }
+    }
+
+    /** " loot=<none|stock> xp=<none|stock>", as the answers write it. */
+    public static String payoutWords(boolean lootStock, boolean xpStock)
+    {
+        return " loot=" + (lootStock ? "stock" : "none") + " xp=" + (xpStock ? "stock" : "none");
+    }
+
+    /**
+     * The game's own loot a creature can give, read from it as the game will at its death (loot.addLoot):
+     * "<oid>(table=<loot.lootTable|none> items=<loot.numItems> level=<intCombatDifficulty> cash=<lo>-<hi>)". items is
+     * the number create.initializeCreature rolled for it, each an item of that table made at that level, beside the
+     * table's required items; cash is the range of loot.getNpcMoney (an NPC's only; 0-0 for a creature of another niche).
+     */
+    public static String stockLoot(obj_id mob) throws InterruptedException
+    {
+        String table = hasObjVar(mob, "loot.lootTable") ? getStringObjVar(mob, "loot.lootTable") : null;
+        String mobType = getCreatureName(mob);
+        int level = getLevel(mob);
+        int lo = 0;
+        int hi = 0;
+        if (mobType != null && !mobType.isEmpty() && level >= 1 && ai_lib.aiGetNiche(mob) == NICHE_NPC)
+        {
+            // loot.getCashForLevel, then getNpcMoney's fallback of 1 to 10 times the level when that gives nothing
+            int lb = dataTableGetInt(loot.TBL_CREATURES, mobType, "minCash");
+            int ub = dataTableGetInt(loot.TBL_CREATURES, mobType, "maxCash");
+            if (ub == 0)
+            {
+                lo = level;
+                hi = 10 * level;
+            }
+            else if (lb > 0 && ub > 0)
+            {
+                lo = Math.min(lb, ub);
+                hi = Math.max(lb, ub);
+            }
+            else
+            {
+                int min = lb > 0 ? Math.max(level, lb) : level;
+                int max = ub > 0 ? Math.min(17 * level, ub) : 17 * level;
+                lo = Math.min(min, max);
+                hi = Math.max(min, max);
+            }
+        }
+        return oidString(mob) + "(table=" + (table == null || table.isEmpty() ? "none" : table) + " items=" + getIntObjVar(mob, "loot.numItems")
+                + " level=" + getIntObjVar(mob, "intCombatDifficulty") + " cash=" + lo + "-" + hi + ")";
+    }
+
+    /**
+     * The refusal of a template that has scripts of its own, for "world" (kind=object) and "prop" without scripts=keep
+     * (bridge 10, swg-gamemaster#566), followed by those scripts. No native reads a template's scripts, so the object is
+     * created, its script list read, and the object destroyed again: its template's OnAttach and OnInitialize have run.
+     */
+    public static final String SCRIPTED_REFUSED = "template: it works through scripts of its own, placed only with scripts=keep: ";
+
+    /** The scripts on an object, "+"-separated without the "script." prefix, or "none"; at most 200 characters. */
+    public static String ownScripts(obj_id o) throws InterruptedException
+    {
+        String[] scripts = getScriptList(o);
+        StringBuilder sb = new StringBuilder();
+        for (String s : scripts == null ? new String[0] : scripts)
+        {
+            if (s != null && !s.isEmpty())
+            {
+                sb.append(sb.length() == 0 ? "" : "+").append(s.startsWith("script.") ? s.substring(7) : s);
+            }
+        }
+        return sb.length() == 0 ? "none" : sb.length() > 200 ? sb.substring(0, 200) + "..." : sb.toString();
+    }
+
+    /** Every script of the bridge, as attached ("gm.<name>"); handback lists and removes these and no other. */
+    public static final String[] BRIDGE_SCRIPTS = { "gm.gm_bridge_player", "gm.gm_chronicle", "gm.gm_prop", "gm.gm_actor", "gm.gm_world", "gm.gm_lease", "gm.gm_news" };
+
+    /**
+     * Handback mode (bridge 10, swg-gamemaster#566): set by "handback action=clean" without a player, ended by
+     * "handback action=resume". Kept like the lease, as a system property of this game server's Java VM, in memory
+     * only: a game server starts without it. While it is on, a character that logs in on this game server is cleaned
+     * (gm.gm_bridge_player: what handback lists is removed) and the observer detaches itself again.
+     */
+    public static final String HANDBACK_PROPERTY = "gm.bridge.handback";
+
+    public static boolean handbackMode()
+    {
+        return "1".equals(System.getProperty(HANDBACK_PROPERTY, "0"));
+    }
+
+    public static void setHandbackMode(boolean on)
+    {
+        System.setProperty(HANDBACK_PROPERTY, on ? "1" : "0");
+    }
+
     /** The game's storyteller items; its immediate_effect rows are the effects the bridge plays (bridge 10). */
     public static final String EFFECT_TABLE = "datatables/item/master_item/storyteller_item.iff";
     /** The value of the table's "type" column for an immediate effect. */
