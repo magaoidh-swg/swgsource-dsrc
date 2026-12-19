@@ -11,7 +11,8 @@ import script.library.*;
  * this game server: while they are the same it only looks again. Once they differ (the lease ran out,
  * was ended, or a new one was taken since) it removes its object: a creature is made invulnerable and
  * taken out of combat first, so that no script of the game puts the removal off for the fight; a
- * lair's creatures (poi.baseObject) within LAIR_RANGE get the same stamp and script and go with it;
+ * lair's creatures carry the lair's stamp and this script from their creation (gm.gm_lair), and any
+ * of its creatures (poi.baseObject) within LAIR_RANGE without it get the same stamp and script and go with it;
  * a corpse goes with its loot. The look after a removal comes as before, so a removal the game
  * refused is tried again. Nothing is saved. Contract: swg-gamemaster docs/design/gm-bridge-protocol.md.
  */

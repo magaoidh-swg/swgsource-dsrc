@@ -331,7 +331,10 @@ public class survey_tool_script extends script.base_script
         String resource_type = params.getString("resource_type");
         int surveyRange = params.getInt("surveyRange");
         int points = params.getInt("points");
-        utils.setScriptVar(player, "gm_survey", resource_type); // magaoidh: for gm.gm_bridge_player's survey event
+        if (gm_bridge_lib.leased())
+        {
+            utils.setScriptVar(player, "gm_survey", resource_type); // magaoidh: for gm.gm_bridge_player's survey event, only under its lease
+        }
         if (requestSurvey(player, resource_class, resource_type, surveyRange, points))
         {
             if (hasObjVar(player, "newbie_handoff.mission.survey"))

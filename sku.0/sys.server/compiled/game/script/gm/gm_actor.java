@@ -429,8 +429,13 @@ public class gm_actor extends script.base_script
                 {
                     setMovementWalk(self);
                 }
+                vector destination = new vector(to.x, to.y, to.z);
+                if (isIdValid(to.cell))
+                {
+                    destination = getTransform_o2w(to.cell).rotateTranslate_l2p(destination);
+                }
                 pathTo(self, to);
-                detail[0] = "moving to " + (int)to.x + " " + (int)to.z;
+                detail[0] = "moving to " + (int)destination.x + " " + (int)destination.z;
                 return true;
             }
             case "follow":
