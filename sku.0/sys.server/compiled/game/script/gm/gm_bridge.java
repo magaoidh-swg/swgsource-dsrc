@@ -278,7 +278,8 @@ public class gm_bridge extends script.base_script
      * "handbackClean=1 handbackMode=<0/1>": handback takes action=clean and resume, and whether this game server
      * is in handback mode; "askEnds=1": ask takes seconds and action=close, and its windows and the countdown bar
      * close on the client at their time, at the end of their lease and at a handback clean; "gcwPending=1":
-     * gcw_status names this game server's grants the game's score does not show yet.
+     * gcw_status names this game server's grants the game's score does not show yet; "leaseOpens=1":
+     * ask opens and countdown bars require a live lease on the player's game server.
      */
     private static String doHello(String id)
     {
@@ -298,7 +299,7 @@ public class gm_bridge extends script.base_script
                 + " " + leaseLine(false) + " interestCap=" + gm_bridge_player.INTEREST_MAX
                 + " reserved=gm:" + (isNameReserved("gm") ? "1" : "0") + ",support:" + (isNameReserved("support") ? "1" : "0")
                 + " chroniclePerform=1 lootGrant=1 payout=loot:none,xp:stock handbackClean=1 handbackMode=" + (gm_bridge_lib.handbackMode() ? "1" : "0")
-                + " askEnds=1 gcwPending=1");
+                + " askEnds=1 gcwPending=1 leaseOpens=1");
     }
 
     /** "lease=<0/1> leaseLeft=<s>", or with scene "lease=<0/1> left=<s> scene=<scene>": the clock read once. */
