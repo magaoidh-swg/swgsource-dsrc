@@ -885,7 +885,9 @@ public class gm_bridge_player extends script.base_script
         if (!gm_bridge_lib.present(self, true))
         {
             // bridge 10: the player is checked again as the verb runs, not only when the console handed it over
-            gm_bridge_lib.writeResult(id, false, getPlayerName(self), "player offline: not connected and in the world when the verb ran; nothing done", hasObjects ? objects : null);
+            String why = "player offline: not connected and in the world when the verb ran; nothing done";
+            // a loot roll's refusals share one prefix, so the service knows nothing was rolled
+            gm_bridge_lib.writeResult(id, false, getPlayerName(self), (verb.equals("grant") && gm_bridge_lib.str(p, "kind").equals("loot") ? LOOT_REFUSED : "") + why, hasObjects ? objects : null);
             return SCRIPT_CONTINUE;
         }
         boolean ok;
@@ -1084,10 +1086,456 @@ public class gm_bridge_player extends script.base_script
                 detail[0] = (applied ? "applied buff " : "buff failed ") + name;
                 return applied;
             }
+            case "loot":
+                return doLootGrant(self, p, detail, objects);
             default:
                 detail[0] = "unknown kind " + kind;
                 return false;
         }
+    }
+
+    /**
+     * Bridge 10 (hello lootGrant=1): the loot tables a direct roll may use, as table or table:column. The
+     * service reviews the same list (swg-gamemaster drivers/swg-source/loot.ts) and sends in allow what
+     * each can roll.
+     */
+    public static final String[] LOOT_TABLES = {
+        "creature/krayt_dragon_high",
+        "creature/krayt_dragon_low",
+        "creature/peko_peko_albatross_high",
+        "creature/ris_armor_components:gurk_king",
+        "creature/ris_armor_components:woolamander"
+    };
+    public static final int LOOT_COUNT_MAX = 50;
+    public static final int LOOT_LEVEL_MAX = 90;
+    /** How many loot item tables deep one roll may be followed (library.loot follows a row naming another table). */
+    public static final int LOOT_DEPTH_MAX = 8;
+    /** Where library.loot opens its tables. */
+    public static final String LOOT_ROOT = "datatables/loot/";
+    /** Every refusal of a loot grant made before anything was rolled starts so: nothing was given. */
+    public static final String LOOT_REFUSED = "loot grant refused: ";
+    /** The most characters an object id takes in a result (a positive long). */
+    private static final int OID_CHARS = 19;
+    /**
+     * The most characters the units of one pair take: ":" and five digits. A static item's charges are at
+     * most 500 (static_item only sets a count up to 500) and a component's count is its row's drop range.
+     */
+    private static final int UNITS_CHARS = 6;
+    /**
+     * Seconds after the roll that its result is settled (gmBridgeLootSettle). The game's object.autostack
+     * stacks a new object one second after it is attached (msgStackItem); when the stack it joined lacked
+     * that script it attaches it there, which stacks again one second later. Three seconds cover both.
+     */
+    public static final int LOOT_SETTLE = 3;
+
+    /**
+     * A direct roll of the game's own loot code into the player's inventory. Before anything is rolled:
+     * name must be one of LOOT_TABLES, count 1 to 50, level 1 to 90, allow a comma-separated list of
+     * outcome names; the table must exist, add no required items, and every outcome it can reach
+     * (following nested item tables as the game does) must be in allow; the answer must fit in one
+     * result, and the inventory must have room for count objects by the game's own test (below). A
+     * refusal answers "loot grant refused: <why>" and fails.
+     *
+     * Then count rolls, each made as library.loot.makeLootInContainer makes one: a random row of the
+     * table's column, a random row of the item table it names (following a nested loot_items row as
+     * createLootItem does), and the game's own loot.createLootItem for that outcome (or
+     * static_item.makeDynamicObject for a dynamic_ row, the call createLootItem makes for it). The bridge
+     * takes those picks itself (rand, as the game does) instead of calling makeLootInContainer, because
+     * makeLootInContainer answers only whether it made anything and its objects cannot be told from
+     * anything else in the inventory: the creators return the object they made, so the bridge knows
+     * exactly this roll's objects and never reports or destroys any other.
+     *
+     * The answer is written LOOT_SETTLE seconds later, after the game's own stacking has run, by
+     * gmBridgeLootSettle: "rolled loot <name> L<level> x<made> of <count>:" and " <oid>=<outcome>:<units>"
+     * for each object made, in the order made, where oid is the object that holds it then.
+     */
+    private boolean doLootGrant(obj_id self, dictionary p, String[] detail, List<String> objects) throws InterruptedException
+    {
+        String name = gm_bridge_lib.str(p, "name");
+        if (!java.util.Arrays.asList(LOOT_TABLES).contains(name))
+        {
+            detail[0] = LOOT_REFUSED + "name: one of the reviewed loot tables (" + String.join(", ", LOOT_TABLES) + ")";
+            return false;
+        }
+        String countText = gm_bridge_lib.str(p, "count");
+        int count = countText.matches("[0-9]{1,3}") ? Integer.parseInt(countText) : 0;
+        if (count < 1 || count > LOOT_COUNT_MAX)
+        {
+            detail[0] = LOOT_REFUSED + "count: a whole number from 1 to " + LOOT_COUNT_MAX;
+            return false;
+        }
+        String levelText = gm_bridge_lib.str(p, "level");
+        int level = levelText.matches("[0-9]{1,3}") ? Integer.parseInt(levelText) : 0;
+        if (level < 1 || level > LOOT_LEVEL_MAX)
+        {
+            detail[0] = LOOT_REFUSED + "level: a whole number from 1 to " + LOOT_LEVEL_MAX;
+            return false;
+        }
+        java.util.Set<String> allow = new java.util.HashSet<>();
+        for (String part : gm_bridge_lib.str(p, "allow").split(","))
+        {
+            String one = part.trim();
+            if (one.isEmpty())
+            {
+                continue;
+            }
+            if (!one.matches("[A-Za-z0-9_./-]{1,200}"))
+            {
+                detail[0] = LOOT_REFUSED + "allow: outcome names (static items, object templates, resource), separated by commas";
+                return false;
+            }
+            allow.add(one);
+        }
+        if (allow.isEmpty())
+        {
+            detail[0] = LOOT_REFUSED + "allow: the outcomes the service checked, separated by commas";
+            return false;
+        }
+        String[] parts = name.split(":");
+        String table = LOOT_ROOT + "loot_types/" + parts[0] + ".iff";
+        String column = parts.length > 1 ? parts[1] : "strItems";
+        if (!dataTableOpen(table) || !dataTableHasColumn(table, column))
+        {
+            detail[0] = LOOT_REFUSED + "the game has no loot table " + name;
+            return false;
+        }
+        if (dataTableHasColumn(table, "strRequiredItems"))
+        {
+            String[] required = dataTableGetStringColumnNoDefaults(table, "strRequiredItems");
+            if (required != null && required.length > 0)
+            {
+                detail[0] = LOOT_REFUSED + name + " gives required items besides the roll";
+                return false;
+            }
+        }
+        String[] refs = dataTableGetStringColumnNoDefaults(table, column);
+        if (refs == null || refs.length == 0)
+        {
+            detail[0] = LOOT_REFUSED + name + " has no rows to roll";
+            return false;
+        }
+        java.util.Set<String> reach = new java.util.TreeSet<>();
+        for (String ref : refs)
+        {
+            String why = lootOutcomes(ref, new ArrayList<>(), reach);
+            if (why != null)
+            {
+                detail[0] = LOOT_REFUSED + why;
+                return false;
+            }
+        }
+        int longest = 0;
+        for (String outcome : reach)
+        {
+            if (!allow.contains(outcome))
+            {
+                detail[0] = LOOT_REFUSED + name + " can roll " + outcome + ", which allow does not hold";
+                return false;
+            }
+            longest = Math.max(longest, outcome.length());
+        }
+        String head = "rolled loot " + name + " L" + level + " x";
+        // the answer lists every object; it must not be cut (gm_bridge_lib.DETAIL_MAX)
+        // each pair is " <oid>=<outcome>:<units>"
+        int fits = (gm_bridge_lib.DETAIL_MAX - head.length() - " of 50:".length() - 2) / (OID_CHARS + 2 + longest + UNITS_CHARS);
+        if (count > fits)
+        {
+            detail[0] = LOOT_REFUSED + "count: at most " + fits + " rolls of " + name + " fit in one answer";
+            return false;
+        }
+        obj_id inv = utils.getInventoryContainer(self);
+        if (!isIdValid(inv))
+        {
+            detail[0] = LOOT_REFUSED + "no inventory";
+            return false;
+        }
+        // The game's create call into a container (ServerWorld::createNewObject, then VolumeContainer::mayAdd)
+        // takes an object while the container's current volume plus the object's volume stays within its total
+        // (VolumeContainer::checkVolume). A container's current volume already holds what its bags hold
+        // (VolumeContainer::childVolumeChanged carries it up), and getVolumeFree is that total less that current
+        // volume: room inside a bag is never counted. Every outcome of the reviewed tables has volume 1 (their
+        // object templates), so count objects need count of it. A larger object is checked as it is made (below).
+        int free = getVolumeFree(inv);
+        if (free < count)
+        {
+            detail[0] = LOOT_REFUSED + "the inventory has room for " + Math.max(0, free) + " of " + count + " item(s)";
+            return false;
+        }
+        // what the inventory holds before the roll, with its units (a count of 0 is one), so that a stack this
+        // roll's objects join can be told by its rise
+        obj_id[] had = getContents(inv);
+        had = had == null ? new obj_id[0] : had;
+        long[] hadIds = new long[had.length];
+        int[] hadUnits = new int[had.length];
+        for (int i = 0; i < had.length; ++i)
+        {
+            hadIds[i] = isIdValid(had[i]) ? had[i].getValue() : 0L;
+            hadUnits[i] = isIdValid(had[i]) ? lootUnits(had[i]) : 0;
+        }
+        String grant = gm_bridge_lib.str(p, "id");
+        List<obj_id> madeIds = new ArrayList<>();
+        List<String> madeOutcomes = new ArrayList<>();
+        List<Integer> madeUnits = new ArrayList<>();
+        try
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                if (getVolumeFree(inv) < 1)
+                {
+                    LIVE_LOG("gm_bridge", "loot grant " + grant + ": the inventory is full after " + madeIds.size() + " object(s); " + (count - i) + " roll(s) not made");
+                    break;
+                }
+                String outcome = lootPick(refs[rand(0, refs.length - 1)]);
+                if (outcome == null || !allow.contains(outcome) || outcome.startsWith("resource"))
+                {
+                    continue; // the game's "resource" row makes nothing (createLootItem); the rest was refused above
+                }
+                obj_id o = outcome.startsWith("dynamic_") ? static_item.makeDynamicObject(outcome, inv, level) : loot.createLootItem(inv, outcome, level);
+                if (!isIdValid(o) || !exists(o))
+                {
+                    continue; // the game made nothing: a template the inventory could not take
+                }
+                if (getVolumeFree(inv) < 0)
+                {
+                    // static items are made overloaded (static_item.createNewItemFunction, createObjectOverloaded):
+                    // never past the room, so this one, just made by this roll, goes again
+                    destroyObject(o);
+                    LIVE_LOG("gm_bridge", "loot grant " + grant + ": destroyed " + gm_bridge_lib.oidString(o) + "=" + outcome + ", past the inventory's room; " + (count - i - 1) + " roll(s) not made");
+                    break;
+                }
+                madeIds.add(o);
+                madeOutcomes.add(outcome);
+                madeUnits.add(lootUnits(o));
+            }
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            // what was made before stays made and is answered
+            System.err.println("gm.gm_bridge_player: loot grant " + grant + " failed part way: " + t);
+        }
+        long[] ids = new long[madeIds.size()];
+        int[] units = new int[madeIds.size()];
+        for (int i = 0; i < ids.length; ++i)
+        {
+            ids[i] = madeIds.get(i).getValue();
+            units[i] = madeUnits.get(i);
+        }
+        dictionary d = new dictionary();
+        d.put("id", grant);
+        d.put("head", head);
+        d.put("count", count);
+        d.put("inv", inv);
+        d.put("hadIds", hadIds);
+        d.put("hadUnits", hadUnits);
+        d.put("madeIds", ids);
+        d.put("madeOutcomes", madeOutcomes.toArray(new String[0]));
+        d.put("madeUnits", units);
+        // persisted: should the character leave the game server first, the game keeps the message and it
+        // runs when the character is next loaded, so a result always comes
+        if (!messageTo(self, "gmBridgeLootSettle", d, LOOT_SETTLE, true))
+        {
+            detail[0] = settleLoot(d, objects); // not deferred: the objects as made, before any stacking
+            return true;
+        }
+        return true; // detail stays null: gmBridgeLootSettle writes the result
+    }
+
+    /** The units an object holds: its count, a count of 0 being one (as library.loot.stackItem counts). */
+    private static int lootUnits(obj_id o) throws InterruptedException
+    {
+        return Math.max(1, getCount(o));
+    }
+
+    /** What a stack is of, as the game's stacking tells it (library.loot.findItemToStack): its static item, else its template. */
+    private static String lootKey(obj_id o) throws InterruptedException
+    {
+        String item = getStaticItemName(o);
+        return item == null || item.isEmpty() ? getTemplateName(o) : item;
+    }
+
+    /**
+     * The outcome a row of a loot type table rolls, picked as makeLootInContainer and createLootItem pick
+     * it: a random row of the item table (column strItemType unless the row names one), and for a row
+     * "loot_items/<table>:<column>" a random row of that table, and so on. Null when a table has no rows.
+     */
+    private static String lootPick(String ref) throws InterruptedException
+    {
+        for (int depth = 0; depth < LOOT_DEPTH_MAX; ++depth)
+        {
+            String[] parts = ref.split(":");
+            String table = LOOT_ROOT + "loot_items/" + parts[0] + ".iff";
+            String column = parts.length > 1 ? parts[1] : "strItemType";
+            String[] rows = dataTableOpen(table) && dataTableHasColumn(table, column) ? dataTableGetStringColumnNoDefaults(table, column) : null;
+            if (rows == null || rows.length == 0)
+            {
+                return null;
+            }
+            String row = rows[rand(0, rows.length - 1)];
+            if (row.contains(".iff") || !row.startsWith("loot_items/"))
+            {
+                return row;
+            }
+            ref = row.substring("loot_items/".length());
+        }
+        return null;
+    }
+
+    /** The result of a loot grant, once the game's stacking has run (LOOT_SETTLE). */
+    public int gmBridgeLootSettle(obj_id self, dictionary params) throws InterruptedException
+    {
+        List<String> objects = new ArrayList<>();
+        String detail;
+        try
+        {
+            detail = settleLoot(params, objects);
+        }
+        catch (InterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            // the objects were made: answer them as made rather than nothing
+            System.err.println("gm.gm_bridge_player: loot grant " + params.getString("id") + " settle failed: " + t);
+            objects.clear();
+            long[] ids = params.getLongArray("madeIds");
+            String[] outcomes = params.getStringArray("madeOutcomes");
+            int[] units = params.getIntArray("madeUnits");
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; ids != null && i < ids.length; ++i)
+            {
+                objects.add(Long.toString(ids[i]));
+                sb.append(' ').append(ids[i]).append('=').append(outcomes[i]).append(':').append(units[i]);
+            }
+            detail = params.getString("head") + objects.size() + " of " + params.getInt("count") + ":" + sb;
+        }
+        gm_bridge_lib.writeResult(params.getString("id"), true, getPlayerName(self), detail, objects);
+        return SCRIPT_CONTINUE;
+    }
+
+    /**
+     * Where each object a roll made is now. One still there holds its own units. One the game's stacking
+     * destroyed (library.loot.stackItem adds its count to a like stack, then destroys it) is held by the
+     * like object of the inventory (same static item, else same template) whose units rose since the roll
+     * by at least its own; failing that, by the one that rose most; and when none rose (the player moved,
+     * used or dropped it first), the answer says 0. Only objects of this roll are answered; the rise of an
+     * object counts from its units before the roll, or for an object this roll made from its units when made.
+     */
+    private static String settleLoot(dictionary d, List<String> objects) throws InterruptedException
+    {
+        long[] hadIds = d.getLongArray("hadIds");
+        int[] hadUnits = d.getIntArray("hadUnits");
+        long[] ids = d.getLongArray("madeIds");
+        String[] outcomes = d.getStringArray("madeOutcomes");
+        int[] units = d.getIntArray("madeUnits");
+        ids = ids == null ? new long[0] : ids;
+        java.util.Map<Long, Integer> from = new java.util.HashMap<>();
+        for (int i = 0; hadIds != null && i < hadIds.length; ++i)
+        {
+            from.put(hadIds[i], hadUnits[i]);
+        }
+        for (int i = 0; i < ids.length; ++i)
+        {
+            from.put(ids[i], units[i]);
+        }
+        java.util.Map<Long, Integer> rise = new java.util.LinkedHashMap<>();
+        java.util.Map<Long, String> keyOf = new java.util.HashMap<>();
+        obj_id inv = d.getObjId("inv");
+        obj_id[] now = isIdValid(inv) && exists(inv) ? getContents(inv) : null;
+        for (obj_id o : now == null ? new obj_id[0] : now)
+        {
+            // an object that came from elsewhere since the roll has no rise of this roll's
+            if (isIdValid(o) && from.containsKey(o.getValue()) && lootUnits(o) > from.get(o.getValue()))
+            {
+                rise.put(o.getValue(), lootUnits(o) - from.get(o.getValue()));
+                keyOf.put(o.getValue(), lootKey(o));
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < ids.length; ++i)
+        {
+            obj_id made = getObjIdWithNull(ids[i]);
+            long holder = 0L;
+            if (isIdValid(made) && exists(made))
+            {
+                holder = ids[i];
+            }
+            else
+            {
+                long most = 0L;
+                for (java.util.Map.Entry<Long, Integer> e : rise.entrySet())
+                {
+                    if (e.getValue() <= 0 || !outcomes[i].equals(keyOf.get(e.getKey())))
+                    {
+                        continue;
+                    }
+                    if (e.getValue() >= units[i])
+                    {
+                        holder = e.getKey();
+                        break;
+                    }
+                    if (most == 0L || e.getValue() > rise.get(most))
+                    {
+                        most = e.getKey();
+                    }
+                }
+                holder = holder != 0L ? holder : most;
+                if (holder != 0L)
+                {
+                    rise.put(holder, Math.max(0, rise.get(holder) - units[i]));
+                }
+            }
+            objects.add(Long.toString(holder));
+            sb.append(' ').append(holder).append('=').append(outcomes[i]).append(':').append(units[i]);
+        }
+        return d.getString("head") + ids.length + " of " + d.getInt("count") + ":" + sb;
+    }
+
+    /**
+     * Add to reach every outcome a row of a loot type table can roll, as library.loot.createLootItem
+     * follows it: ref is an item table under loot_items/, with an optional column (default strItemType);
+     * a row "loot_items/<table>:<column>" is another such table. Null, or why the bridge will not roll it.
+     */
+    private static String lootOutcomes(String ref, List<String> seen, java.util.Set<String> reach) throws InterruptedException
+    {
+        if (!ref.matches("[a-z0-9_]+(/[a-z0-9_]+)*(:[a-z0-9_]+)?") || seen.contains(ref) || seen.size() >= LOOT_DEPTH_MAX)
+        {
+            return "the loot item table " + ref + " is not one the bridge follows (a bad name, a loop, or more than " + LOOT_DEPTH_MAX + " deep)";
+        }
+        String[] parts = ref.split(":");
+        String table = LOOT_ROOT + "loot_items/" + parts[0] + ".iff";
+        String column = parts.length > 1 ? parts[1] : "strItemType";
+        String[] rows = dataTableOpen(table) && dataTableHasColumn(table, column) ? dataTableGetStringColumnNoDefaults(table, column) : null;
+        if (rows == null || rows.length == 0)
+        {
+            return "the loot item table " + ref + " has no rows the game can roll";
+        }
+        seen.add(ref);
+        for (String row : rows)
+        {
+            if (row.contains(".iff") || !row.startsWith("loot_items/"))
+            {
+                reach.add(row); // createLootItem takes a row naming a template first
+
+                continue;
+            }
+            // createLootItem follows a nested table only with its column
+            if (row.split(":").length != 2)
+            {
+                return "the loot item table " + ref + " names " + row + " without one column";
+            }
+            String why = lootOutcomes(row.substring("loot_items/".length()), seen, reach);
+            if (why != null)
+            {
+                return why;
+            }
+        }
+        seen.remove(seen.size() - 1);
+        return null;
     }
 
     public int gmBridgePayOk(obj_id self, dictionary params) throws InterruptedException
@@ -2684,9 +3132,41 @@ public class gm_bridge_player extends script.base_script
                     case pgc_quests.SAGA_PVP_OBJECTIVE:
                         spec += "~" + gm_bridge_lib.num(p, "count", 1, 1, 20);
                         break;
-                    default:
-                        detail[0] = "relic " + relic + " is a " + type + " task, which cannot be used here (use kill, kill and loot, travel, comm, craft or pvp relics)";
+                    case pgc_quests.SAGA_PERFORM:
+                    {
+                        // bridge 10 (hello chroniclePerform=1): gm.gm_chronicle completes it (the game's own check never does)
+                        String cell = pgc_quests.getStringRelicData("cell_name", getCollectionSlotCategoryInfo(relic));
+                        if (cell == null || cell.isEmpty())
+                        {
+                            detail[0] = "relic " + relic + " names no room to perform in (no cell_name in its row of collection.tab)";
+                            return false;
+                        }
+                        // a fifth field, so the game's builder weighs the task and marks the quest as entertaining
+                        spec += "~0";
+                        break;
+                    }
+                    case pgc_quests.SAGA_RETRIEVE_ITEM:
+                        detail[0] = "relic " + relic + " is a retrieve task, which the game never completes; use a find task and place the object with prop";
                         return false;
+                    default:
+                        detail[0] = "relic " + relic + " is a " + type + " task, which cannot be used here (use kill, kill and loot, travel, comm, craft, pvp or perform relics)";
+                        return false;
+                }
+                String what = gm_bridge_lib.str(p, "what");
+                int performType = -1;
+                if (type.equals(pgc_quests.SAGA_PERFORM))
+                {
+                    if (!what.isEmpty() && !what.matches("[0-3]"))
+                    {
+                        detail[0] = "what: a whole number from 0 to 3 (0 any performance, 1 dance, 2 music, 3 juggling)";
+                        return false;
+                    }
+                    performType = what.isEmpty() ? 0 : Integer.parseInt(what);
+                }
+                else if (!what.isEmpty())
+                {
+                    detail[0] = "what: only a perform relic takes a performance type";
+                    return false;
                 }
                 boolean anywhere = relic.equals(pgc_quests.PGC_RELIC_SLOT_GOTO_GENERIC_LOC);
                 if (!anywhere && !gm_bridge_lib.str(p, "planet").isEmpty())
@@ -2720,6 +3200,14 @@ public class gm_bridge_player extends script.base_script
                         return false;
                     }
                     utils.setScriptVar(self, CHRONICLE + ".p" + n, 1);
+                }
+                if (performType >= 0)
+                {
+                    utils.setScriptVar(self, CHRONICLE + ".h" + n, performType);
+                }
+                else
+                {
+                    utils.removeScriptVar(self, CHRONICLE + ".h" + n);
                 }
                 utils.setScriptVar(self, CHRONICLE + ".t" + n, spec);
                 utils.setScriptVar(self, CHRONICLE + ".n", n + 1);
@@ -2977,6 +3465,11 @@ public class gm_bridge_player extends script.base_script
                 {
                     setObjVar(made, base + ".social_group", "-"); // not the relic's group: only the named creature counts
                     setObjVar(made, base + ".creature_name", utils.getStringScriptVar(self, CHRONICLE + ".c" + i));
+                }
+                if (utils.hasScriptVar(self, CHRONICLE + ".h" + i))
+                {
+                    // a perform task's kind of performance, read before the relic's own "what" (pgc_quests.getIntPgcTaskData)
+                    setObjVar(made, base + ".what", utils.getIntScriptVar(self, CHRONICLE + ".h" + i));
                 }
             }
             utils.removeScriptVarTree(self, CHRONICLE);
