@@ -234,7 +234,9 @@ public class gm_bridge extends script.base_script
      * builder, builderCredits: [CharacterBuilder] builderEnabled and creditsEnabled are on (bridge 8).
      * From bridge 10: "lease=<0/1> leaseLeft=<s> interestCap=<n> reserved=gm:<0/1>,support:<0/1>": this game
      * server's lease (see doLease), the most interests a character keeps, and whether the game refuses the
-     * two names players tell (datatables/name/reserved.tab), read with the game's own name check.
+     * two names players tell (datatables/name/reserved.tab), read with the game's own name check;
+     * "chroniclePerform=1 lootGrant=1": "chronicle" takes perform relics, which gm.gm_chronicle completes,
+     * and "grant" takes kind=loot.
      */
     private static String doHello(String id)
     {
@@ -252,7 +254,8 @@ public class gm_bridge extends script.base_script
                 + " scene=" + getCurrentSceneName() + " detached=1 builder=" + (builderOn("builderEnabled") ? "1" : "0")
                 + " builderCredits=" + (builderOn("creditsEnabled") ? "1" : "0")
                 + " " + leaseLine(false) + " interestCap=" + gm_bridge_player.INTEREST_MAX
-                + " reserved=gm:" + (isNameReserved("gm") ? "1" : "0") + ",support:" + (isNameReserved("support") ? "1" : "0"));
+                + " reserved=gm:" + (isNameReserved("gm") ? "1" : "0") + ",support:" + (isNameReserved("support") ? "1" : "0")
+                + " chroniclePerform=1 lootGrant=1");
     }
 
     /** "lease=<0/1> leaseLeft=<s>", or with scene "lease=<0/1> left=<s> scene=<scene>": the clock read once. */
@@ -1110,6 +1113,7 @@ public class gm_bridge extends script.base_script
      *   gcw_status: read only, any game server; region (a war score category), or scene (that planet's
      *          war regions, gcw_region_<scene>_<n>); answers "region=<name> imperial=<percent|unknown> points=<n>",
      *          or "scene=<scene> regions=<name>:<percent|unknown>:<points>,...". See gcwStatus.
+     *   read:  bridge 10, read only, no lease; oids (1 to READ_MAX); see doWorldRead.
      */
     private static String doWorld(String id, dictionary q) throws InterruptedException
     {
@@ -1117,6 +1121,10 @@ public class gm_bridge extends script.base_script
         if (action.equals("gcw_status"))
         {
             return doGcwStatus(id, q);
+        }
+        if (action.equals("read"))
+        {
+            return doWorldRead(id, q);
         }
         if (action.equals("check") || action.equals("remove"))
         {
@@ -1218,7 +1226,7 @@ public class gm_bridge extends script.base_script
         }
         if (!action.equals("place"))
         {
-            return err(id, "action: place, check, remove, gcw or gcw_status");
+            return err(id, "action: place, check, remove, read, gcw or gcw_status");
         }
         String scene = gm_bridge_lib.str(q, "scene");
         if (!scene.equals(getCurrentSceneName()))
@@ -1353,6 +1361,77 @@ public class gm_bridge extends script.base_script
             return err(id, "kind: npc or object");
         }
         return ok(id, "objects=" + String.join(",", made));
+    }
+
+    /** The most objects one "world action=read" answers for: an answer is one line, cut at 1,500 characters. */
+    public static final int READ_MAX = 3;
+
+    /**
+     * Where objects are, on this game server (bridge 10). Read only: no lease, no player, any game server.
+     * oids: 1 to READ_MAX object ids, separated by commas. Answers "scene=<scene> read=<n>", then for
+     * each id in the order asked " | oid=<id> here=0" when this game server does not hold it (no such
+     * object, or one another game server is authoritative for), else " | oid=<id> here=1 in=<the cell or
+     * container holding it, 0 in the world> cell=<the name of the cell it is in, or none> x=<x> y=<y>
+     * z=<z> (its position in the world, whole metres) template=<template> change=<its gm_world tag, or
+     * none> lease=<the id of the lease it was placed under (gm_lease.id), or none>".
+     */
+    private static String doWorldRead(String id, dictionary q) throws InterruptedException
+    {
+        List<obj_id> asked = new ArrayList<>();
+        for (String part : gm_bridge_lib.str(q, "oids").split(","))
+        {
+            String one = part.trim();
+            if (one.isEmpty())
+            {
+                continue;
+            }
+            long n;
+            try
+            {
+                n = one.matches("[1-9][0-9]{0,18}") ? Long.parseLong(one) : 0L;
+            }
+            catch (NumberFormatException e)
+            {
+                n = 0L;
+            }
+            if (n <= 0L)
+            {
+                return err(id, "bad oid " + one);
+            }
+            asked.add(getObjIdWithNull(n));
+        }
+        if (asked.isEmpty() || asked.size() > READ_MAX)
+        {
+            return err(id, "oids: 1 to " + READ_MAX + " object ids, separated by commas");
+        }
+        StringBuilder out = new StringBuilder("scene=" + getCurrentSceneName() + " read=" + asked.size());
+        for (obj_id o : asked)
+        {
+            out.append(" | oid=").append(gm_bridge_lib.oidString(o));
+            if (!isIdValid(o) || !exists(o) || !o.isAuthoritative())
+            {
+                out.append(" here=0");
+                continue;
+            }
+            location here = getLocation(o);
+            location world = getWorldLocation(o);
+            String cell = here != null && isIdValid(here.cell) ? getCellName(here.cell) : null;
+            out.append(" here=1 in=").append(gm_bridge_lib.oidString(isIdValid(getContainedBy(o)) ? getContainedBy(o) : null))
+                    .append(" cell=").append(readToken(cell))
+                    .append(" x=").append(world == null ? 0 : Math.round(world.x))
+                    .append(" y=").append(world == null ? 0 : Math.round(world.y))
+                    .append(" z=").append(world == null ? 0 : Math.round(world.z))
+                    .append(" template=").append(readToken(getTemplateName(o)))
+                    .append(" change=").append(readToken(hasObjVar(o, WORLD_VAR) ? getStringObjVar(o, WORLD_VAR) : null))
+                    .append(" lease=").append(readToken(hasObjVar(o, gm_bridge_lib.LEASE_STAMP) ? getStringObjVar(o, gm_bridge_lib.LEASE_STAMP) : null));
+        }
+        return ok(id, out.toString());
+    }
+
+    /** One word of a read answer: "none" for nothing, no space or bar inside. */
+    private static String readToken(String s)
+    {
+        return s == null || s.isEmpty() ? "none" : s.replaceAll("[\\s|]", "_");
     }
 
     /** The game's lair object (systems.spawning.spawn_base, createTemplate). */

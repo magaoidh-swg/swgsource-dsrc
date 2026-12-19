@@ -7,8 +7,9 @@ import script.library.*;
  * GM bridge chronicle watcher: attached to each chronicle the "chronicle" verb starts. It reports how
  * the quest moves on as "chronicle" events: activated, task (each completed task, once), complete,
  * abandoned, destroyed. It observes what the game's own script (quest.task.pgc.quest_holocron) is
- * told and where the holocron is kept, and changes nothing. Contract: swg-gamemaster
- * docs/design/gm-bridge-protocol.md.
+ * told and where the holocron is kept, and changes nothing, except a perform task (bridge 10): it
+ * times and completes that in place of the game's own handlers, which never complete one (below).
+ * Contract: swg-gamemaster docs/design/gm-bridge-protocol.md.
  */
 public class gm_chronicle extends script.base_script
 {
@@ -161,10 +162,137 @@ public class gm_chronicle extends script.base_script
         return SCRIPT_CONTINUE;
     }
 
+    /*
+     * Perform tasks (bridge 10, hello chroniclePerform=1). The game's own handlers on the holocron
+     * (quest.task.pgc.quest_holocron startPerform and CheckPerformanceComplete) never complete one: the
+     * check reads the played time of the holocron, which is no player, so the time left never runs out;
+     * and an outdoor start reads the name of no cell. This script runs before them (attached last, so
+     * first in the object's script list, before and after a reload) and does the same work right for the
+     * quests the bridge starts, then returns SCRIPT_OVERRIDE so theirs does not run. The game's
+     * stopPerform still clears the two script variables, which ends a performance's claim here too.
+     */
+
+    /** The scripts the game attaches while a character dances, plays music or juggles: perform types 1, 2, 3 (groundquests.PERFORM_*). */
+    private static final String[] PERFORMING = { null, "systems.skills.performance.active_dance", "systems.skills.performance.active_music", "systems.skills.performance.active_juggle" };
+
+    /** The kind of performance the player is giving now: 1 dance, 2 music, 3 juggling, 0 none. */
+    private static int performingNow(obj_id player) throws InterruptedException
+    {
+        for (int kind = 1; kind < PERFORMING.length; ++kind)
+        {
+            if (hasScript(player, PERFORMING[kind]))
+            {
+                return kind;
+            }
+        }
+        return 0;
+    }
+
+    /** Whether the player stands in a cell of that name; never outdoors. */
+    private static boolean inCell(obj_id player, String cellName) throws InterruptedException
+    {
+        location at = getLocation(player);
+        if (at == null || !isIdValid(at.cell) || cellName == null || cellName.isEmpty())
+        {
+            return false;
+        }
+        return cellName.equals(getCellName(at.cell));
+    }
+
+    private static void clearPerform(obj_id self, String base) throws InterruptedException
+    {
+        utils.removeScriptVar(self, base + ".performEndTime");
+        utils.removeScriptVar(self, base + ".performCurrentlyPerforming");
+    }
+
+    /** Each open perform task of the current phase that this performance satisfies starts its clock. */
+    public int startPerform(obj_id self, dictionary params) throws InterruptedException
+    {
+        obj_id player = pgc_quests.getQuestPlayer(self);
+        if (!gm_bridge_lib.present(player, true))
+        {
+            return SCRIPT_OVERRIDE;
+        }
+        int kind = params == null ? 0 : params.getInt(groundquests.PERFORM_TYPE);
+        int played = getPlayerPlayedTime(player);
+        String phase = pgc_quests.getActivePhaseObjVarString(self);
+        for (int s = 0; s < pgc_quests.PGC_QUEST_MAX_NUM_TASKS_PER_PHASE; ++s)
+        {
+            String task = pgc_quests.getTaskObjVarString(s);
+            if (!pgc_quests.SAGA_PERFORM.equals(pgc_quests.getActiveTaskTaskType(self, phase, task)) || pgc_quests.isTaskComplete(self, phase, task))
+            {
+                continue;
+            }
+            String base = pgc_quests.getPgcBaseObjVar(phase, task);
+            String[] relic = getCollectionSlotCategoryInfo(pgc_quests.getRelicName(self, phase, task));
+            int want = pgc_quests.getIntPgcTaskData(self, base, "what", relic);
+            if ((want != 0 && want != kind) || !inCell(player, pgc_quests.getStringPgcTaskData(self, base, "cell_name", relic)) || played < 0)
+            {
+                clearPerform(self, base);
+                continue;
+            }
+            int duration = pgc_quests.getIntPgcTaskData(self, base, "duration", relic);
+            if (duration <= 0)
+            {
+                duration = 10; // as the game's own handler
+            }
+            int end = played + duration;
+            utils.setScriptVar(self, base + ".performEndTime", end);
+            utils.setScriptVar(self, base + ".performCurrentlyPerforming", true);
+            checkPerformLater(self, phase, task, end, duration);
+        }
+        return SCRIPT_OVERRIDE;
+    }
+
+    private static void checkPerformLater(obj_id self, String phase, String task, int end, int delay) throws InterruptedException
+    {
+        dictionary d = new dictionary();
+        d.put("phaseString", phase);
+        d.put("taskString", task);
+        d.put("gmEnd", end);
+        messageTo(self, "CheckPerformanceComplete", d, Math.max(1, delay), false);
+    }
+
+    /**
+     * A perform task completes when its clock has run out by the player's played time, the task is still
+     * open in the current phase, and the player is still giving that kind of performance in that cell. A
+     * timer of an earlier start (the player stopped and began again) does nothing: the new start's timer decides.
+     */
     public int CheckPerformanceComplete(obj_id self, dictionary params) throws InterruptedException
     {
+        String phase = params == null ? null : params.getString("phaseString");
+        String task = params == null ? null : params.getString("taskString");
+        if (phase == null || task == null || !phase.equals(pgc_quests.getActivePhaseObjVarString(self)) || pgc_quests.isTaskComplete(self, phase, task)
+                || !pgc_quests.SAGA_PERFORM.equals(pgc_quests.getActiveTaskTaskType(self, phase, task)))
+        {
+            return SCRIPT_OVERRIDE;
+        }
+        String base = pgc_quests.getPgcBaseObjVar(phase, task);
+        int end = params.getInt("gmEnd");
+        if (!utils.hasScriptVar(self, base + ".performCurrentlyPerforming") || !utils.hasScriptVar(self, base + ".performEndTime")
+                || utils.getIntScriptVar(self, base + ".performEndTime") != end)
+        {
+            return SCRIPT_OVERRIDE; // stopped, or a stale timer
+        }
+        obj_id player = pgc_quests.getQuestPlayer(self);
+        String[] relic = getCollectionSlotCategoryInfo(pgc_quests.getRelicName(self, phase, task));
+        int want = pgc_quests.getIntPgcTaskData(self, base, "what", relic);
+        int kind = gm_bridge_lib.present(player, true) ? performingNow(player) : 0;
+        if (kind == 0 || (want != 0 && want != kind) || !inCell(player, pgc_quests.getStringPgcTaskData(self, base, "cell_name", relic)))
+        {
+            clearPerform(self, base);
+            return SCRIPT_OVERRIDE;
+        }
+        int played = getPlayerPlayedTime(player);
+        if (played < 0 || end - played > 1)
+        {
+            checkPerformLater(self, phase, task, end, played < 0 ? 10 : end - played);
+            return SCRIPT_OVERRIDE;
+        }
+        clearPerform(self, base);
+        pgc_quests.setTaskComplete(self, phase, task);
         lookSoon(self);
-        return SCRIPT_CONTINUE;
+        return SCRIPT_OVERRIDE;
     }
 
     public int OnCraftedPrototype(obj_id self, dictionary params) throws InterruptedException
