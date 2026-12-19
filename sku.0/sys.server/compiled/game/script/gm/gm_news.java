@@ -61,7 +61,7 @@ public class gm_news extends script.base_script
      */
     public int OnTriggerVolumeEntered(obj_id self, String volumeName, obj_id breacher) throws InterruptedException
     {
-        if (!VOLUME.equals(volumeName) || !isIdValid(breacher) || !isPlayer(breacher) || !gm_bridge_lib.leased())
+        if (!VOLUME.equals(volumeName) || !gm_bridge_lib.present(breacher, false) || !gm_bridge_lib.leased())
         {
             return SCRIPT_CONTINUE;
         }

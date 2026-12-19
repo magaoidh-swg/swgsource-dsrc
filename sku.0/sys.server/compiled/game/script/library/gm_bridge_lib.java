@@ -63,6 +63,22 @@ public class gm_bridge_lib extends script.base_script
         return v.isEmpty() ? def : (int)Math.max(min, Math.min(max, Long.parseLong(v)));
     }
 
+    /** Whether a param is absent or a whole number (bridge 10: refused in words before num would throw). */
+    public static boolean wholeOrAbsent(dictionary d, String key)
+    {
+        String v = str(d, key);
+        return v.isEmpty() || v.matches("-?[0-9]{1,9}");
+    }
+
+    /**
+     * A player the bridge may act on now (bridge 10): a player character, connected and in the world; with
+     * here, also authoritative on this game server (where its own script runs).
+     */
+    public static boolean present(obj_id p, boolean here) throws InterruptedException
+    {
+        return isIdValid(p) && exists(p) && isPlayer(p) && isPlayerConnected(p) && isInWorld(p) && (!here || p.isAuthoritative());
+    }
+
     public static String json(String s)
     {
         if (s == null)
@@ -146,7 +162,8 @@ public class gm_bridge_lib extends script.base_script
         return 0;
     }
 
-    public static void writeEvent(String type, String fields)
+    /** Whether the line was appended (bridge 10: a caller that consumes something on it checks). */
+    public static boolean writeEvent(String type, String fields)
     {
         String line = "{\"ts\":" + json(Instant.now().truncatedTo(ChronoUnit.SECONDS).toString()) + ",\"type\":" + json(type) + fields + "}\n";
         synchronized (EVENTS_LOCK)
@@ -159,10 +176,12 @@ public class gm_bridge_lib extends script.base_script
                 {
                     out.write(line.getBytes(StandardCharsets.UTF_8));
                 }
+                return true;
             }
             catch (Exception e)
             {
                 System.err.println("gm_bridge_lib: cannot write " + EVENTS_FILE + ": " + e);
+                return false;
             }
         }
     }
@@ -203,42 +222,99 @@ public class gm_bridge_lib extends script.base_script
      * game server's Java VM, so every script class sees the same value whatever loaded it; in memory
      * only, so a game server starts without a lease. Without one the bridge writes no player
      * observation and what it placed removes itself (gm.gm_lease).
+     * The property holds "<until> <id>": the lease's id is new at each renew that finds no live lease
+     * (the first, after an off, after a lapse) and kept by a renew of a live one. Everything placed is
+     * stamped with the id it was placed under (LEASE_STAMP), and goes once that is not the live id.
      */
-    public static final String LEASE_PROPERTY = "gm.bridge.lease.until";
+    public static final String LEASE_PROPERTY = "gm.bridge.lease";
     public static final int LEASE_MIN = 60;
     public static final int LEASE_MAX = 3600;
     /** Seconds between two looks of a placed object at the lease. */
     public static final int LEASE_LOOK = 30;
+    /** Objvar on everything placed: the id of the lease it was placed under. */
+    public static final String LEASE_STAMP = "gm_lease.id";
     public static final String NOT_LEASED = "the bridge is not leased on this game server (lease action=renew first)";
 
-    private static long leaseLeftMillis()
+    /** The lease now, read once: { milliseconds left (0 without one), its id ("" without one) }. */
+    public static Object[] leaseNow()
     {
         try
         {
-            return Math.max(0L, Long.parseLong(System.getProperty(LEASE_PROPERTY, "0")) - System.currentTimeMillis());
+            String[] v = System.getProperty(LEASE_PROPERTY, "0 -").split(" ");
+            long left = Long.parseLong(v[0]) - System.currentTimeMillis();
+            return left > 0L && v.length > 1 ? new Object[] { left, v[1] } : new Object[] { 0L, "" };
         }
         catch (Throwable t)
         {
-            return 0L;
+            return new Object[] { 0L, "" };
         }
     }
 
     /** Whether the service holds a lease on this game server now. */
     public static boolean leased()
     {
-        return leaseLeftMillis() > 0L;
+        return (Long)leaseNow()[0] > 0L;
     }
 
-    /** The seconds the lease has left, rounded up; 0 without one. */
-    public static int leaseLeft()
+    /** The id of the live lease, "" without one. */
+    public static String leaseId()
     {
-        return (int)((leaseLeftMillis() + 999L) / 1000L);
+        return (String)leaseNow()[1];
     }
 
-    /** Renew the lease for seconds from now, or end it with 0. */
+    /** Milliseconds as whole seconds, rounded up: a live lease never shows 0. */
+    public static int leaseSeconds(long millis)
+    {
+        return (int)((millis + 999L) / 1000L);
+    }
+
+    /** Renew the lease for seconds from now (a live lease keeps its id, none gets a new one), or end it with 0. */
     public static void setLease(int seconds)
     {
-        System.setProperty(LEASE_PROPERTY, Long.toString(seconds <= 0 ? 0L : System.currentTimeMillis() + seconds * 1000L));
+        synchronized (System.getProperties())
+        {
+            if (seconds <= 0)
+            {
+                System.setProperty(LEASE_PROPERTY, "0 -");
+                return;
+            }
+            String id = leaseId();
+            if (id.isEmpty())
+            {
+                id = Long.toString(System.currentTimeMillis(), 36) + Long.toString(System.nanoTime() & 0xfffffL, 36);
+            }
+            System.setProperty(LEASE_PROPERTY, (System.currentTimeMillis() + seconds * 1000L) + " " + id);
+        }
+    }
+
+    /**
+     * Give something the bridge has just placed to the lease (bridge 10): stamp it with stamp (null: the
+     * live lease's id) and attach gm.gm_lease, which removes it once that is not the live lease's id.
+     * Null when done, else why not; then the caller destroys the object and answers an error. Refused for
+     * an object the game saves: its template persists by default (ServerWorld::createNewObjectIntermediate
+     * persists it at creation) and no script call makes it unsaved again.
+     */
+    public static String leasePlaced(obj_id o, String stamp) throws InterruptedException
+    {
+        String id = stamp == null ? leaseId() : stamp;
+        if (!isIdValid(o))
+        {
+            return "the object could not be created";
+        }
+        if (isObjectPersisted(o))
+        {
+            return "the game saves objects of " + getTemplateName(o) + " (persistByDefault); the bridge places only what goes with its lease";
+        }
+        if (id.isEmpty())
+        {
+            return NOT_LEASED;
+        }
+        setObjVar(o, LEASE_STAMP, id);
+        if (!hasScript(o, "gm.gm_lease") && attachScript(o, "gm.gm_lease") != SCRIPT_CONTINUE)
+        {
+            return "gm.gm_lease could not be attached";
+        }
+        return null;
     }
 
     /** The game's storyteller items; its immediate_effect rows are the effects the bridge plays (bridge 10). */

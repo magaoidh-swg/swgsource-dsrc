@@ -395,6 +395,7 @@ public class gm_bridge_player extends script.base_script
             detail[0] = gm_bridge_lib.NOT_LEASED + "; no interest kept";
             return false;
         }
+        armedInterests(self, ""); // drops the expired first, so they never fill the eight
         List<String> keys = new ArrayList<>();
         for (String k : interestKeys(self))
         {
@@ -561,7 +562,21 @@ public class gm_bridge_player extends script.base_script
         return SCRIPT_CONTINUE;
     }
 
-    /** A join and a formed group are one notice: the check, queued once, reads the group as it is then. */
+    /**
+     * Fired on every member, past and present, when the group's members change (GroupUpdateObserver): the
+     * only trigger a member already in the group gets when someone else joins. Signature as the engine's
+     * table has it (ScriptFunctionTable: "OO[O[O[").
+     */
+    public int OnGroupMembersChanged(obj_id self, obj_id groupId, obj_id[] groupMembers, obj_id[] addedMembers, obj_id[] removedMembers) throws InterruptedException
+    {
+        if (addedMembers != null && addedMembers.length > 0)
+        {
+            noticeGroup(self);
+        }
+        return SCRIPT_CONTINUE;
+    }
+
+    /** A join, a formed group and a member added are one notice: the check, queued once, reads the group as it is then. */
     private void noticeGroup(obj_id self) throws InterruptedException
     {
         try
@@ -622,9 +637,9 @@ public class gm_bridge_player extends script.base_script
             dropInterest(self, key);
             return SCRIPT_CONTINUE;
         }
-        if (!gm_bridge_lib.leased())
+        if (!gm_bridge_lib.leased() || !gm_bridge_lib.present(self, true))
         {
-            return SCRIPT_CONTINUE;
+            return SCRIPT_CONTINUE; // nothing now; the interest waits for its next trigger
         }
         String kind = utils.getStringScriptVar(self, base + ".kind");
         String fields;
@@ -646,9 +661,13 @@ public class gm_bridge_player extends script.base_script
             return SCRIPT_CONTINUE; // not so: the interest stays armed
         }
         String run = utils.getStringScriptVar(self, base + ".run");
-        dropInterest(self, key);
-        gm_bridge_lib.writeEvent("interest", ",\"player\":" + gm_bridge_lib.json(getPlayerName(self)) + ",\"oid\":" + gm_bridge_lib.json(gm_bridge_lib.oidString(self))
-                + ",\"key\":" + gm_bridge_lib.json(key) + ",\"run\":" + gm_bridge_lib.json(run) + ",\"kind\":" + gm_bridge_lib.json(kind) + fields);
+        if (!gm_bridge_lib.writeEvent("interest", ",\"player\":" + gm_bridge_lib.json(getPlayerName(self)) + ",\"oid\":" + gm_bridge_lib.json(gm_bridge_lib.oidString(self))
+                + ",\"key\":" + gm_bridge_lib.json(key) + ",\"run\":" + gm_bridge_lib.json(run) + ",\"kind\":" + gm_bridge_lib.json(kind) + fields))
+        {
+            queueInterestCheck(self, key, INTEREST_STALE); // not written: kept, and checked again
+            return SCRIPT_CONTINUE;
+        }
+        dropInterest(self, key); // consumed only once its event is written
         return SCRIPT_CONTINUE;
     }
 
@@ -689,9 +708,9 @@ public class gm_bridge_player extends script.base_script
         int present = 0;
         for (obj_id m : members == null ? new obj_id[0] : members)
         {
-            if (!isIdValid(m) || m.equals(self) || !exists(m) || !isPlayer(m))
+            if (!gm_bridge_lib.present(m, false) || m.equals(self))
             {
-                continue;
+                continue; // only another player, connected and in the world
             }
             float d = getDistance(self, m);
             if (d < 0.0f || d > GROUP_NEAR || present >= 8)
@@ -727,6 +746,20 @@ public class gm_bridge_player extends script.base_script
         return ",\"slot\":" + gm_bridge_lib.json(slot) + ",\"collection\":" + gm_bridge_lib.json(collection) + ",\"value\":" + value + ",\"current\":" + current;
     }
 
+    /** Bridge 10: whether each of these params is absent or a whole number; else the refusal "<key>: a whole number". */
+    private static boolean wholeNumbers(dictionary p, String[] detail, String... keys)
+    {
+        for (String key : keys)
+        {
+            if (!gm_bridge_lib.wholeOrAbsent(p, key))
+            {
+                detail[0] = key + ": a whole number";
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** effect at the player (bridge 10): an immediate effect of the game's storyteller table, for the players near them. */
     private static boolean doEffect(obj_id self, dictionary p, String[] detail) throws InterruptedException
     {
@@ -738,6 +771,10 @@ public class gm_bridge_player extends script.base_script
             detail[0] = why;
             return false;
         }
+        if (!wholeNumbers(p, detail, "range"))
+        {
+            return false;
+        }
         int range = gm_bridge_lib.num(p, "range", gm_bridge_lib.EFFECT_RANGE, gm_bridge_lib.EFFECT_RANGE_MIN, gm_bridge_lib.EFFECT_RANGE_MAX);
         location at = getLocation(self);
         int players = gm_bridge_lib.playEffect(file[0], at, range);
@@ -747,8 +784,10 @@ public class gm_bridge_player extends script.base_script
 
     /** The roots of the objvars the bridge's scripts write on objects. */
     private static final String[] HANDBACK_OBJVARS = { "gm_chronicle", "gm_prop", "gm_world", "gm_world_keeper", "gm_actor" };
-    /** At most this many objects of the inventory and the datapad are looked at. */
+    /** At most this many objects of the inventory and the datapad are looked at in one call. */
     public static final int HANDBACK_MAX = 1000;
+    /** At most this many characters of items in one answer; the rest is the next page (from). */
+    public static final int HANDBACK_CHARS = 2000;
 
     /** The bridge's scripts on an object, "+"-separated, or "none". */
     private static String bridgeScripts(obj_id o) throws InterruptedException
@@ -784,38 +823,54 @@ public class gm_bridge_player extends script.base_script
      * handback (bridge 10): what the bridge left on this character that the game saves with it and that
      * would outlive the bridge's removal. Read only. The bridge's scripts on the character, the objvar
      * "invulnerable" (act invulnerable; the game's own GM command sets the same), and every object of the
-     * inventory and the datapad (looked into, at most HANDBACK_MAX) carrying a script or an objvar root of
-     * the bridge: a Chronicle holocron and its watcher, for one.
+     * inventory and the datapad (looked into to the bottom) carrying a script or an objvar root of the
+     * bridge: a Chronicle holocron and its watcher, for one. In pages: from (default 0) is the first object
+     * looked at, in the order inventory then datapad; a call looks at most at HANDBACK_MAX objects and
+     * lists at most HANDBACK_CHARS characters of items, and ends "from=<from> looked=<n> more=<0|1>"; with
+     * more=1 the next page is from=<from + n>.
      */
-    private static boolean doHandback(obj_id self, String[] detail) throws InterruptedException
+    private static boolean doHandback(obj_id self, dictionary p, String[] detail) throws InterruptedException
     {
+        if (!wholeNumbers(p, detail, "from"))
+        {
+            return false;
+        }
+        int from = gm_bridge_lib.num(p, "from", 0, 0, 1000000);
         StringBuilder sb = new StringBuilder("handback ").append(getPlayerName(self)).append(": scripts=").append(bridgeScripts(self))
                 .append(" objvars=").append(hasObjVar(self, "invulnerable") ? "invulnerable" : "none");
-        List<String> items = new ArrayList<>();
-        int looked = 0;
+        List<obj_id> all = new ArrayList<>();
         for (obj_id container : new obj_id[] { utils.getInventoryContainer(self), utils.getPlayerDatapad(self) })
         {
-            obj_id[] all = isIdValid(container) ? utils.getContents(container, true) : null;
-            for (obj_id o : all == null ? new obj_id[0] : all)
+            obj_id[] inside = isIdValid(container) ? utils.getContents(container, true) : null;
+            all.addAll(java.util.Arrays.asList(inside == null ? new obj_id[0] : inside));
+        }
+        StringBuilder items = new StringBuilder();
+        int looked = 0;
+        for (int i = from; i < all.size() && looked < HANDBACK_MAX; ++i)
+        {
+            obj_id o = all.get(i);
+            String entry = null;
+            if (isIdValid(o))
             {
-                if (looked >= HANDBACK_MAX)
-                {
-                    break;
-                }
-                ++looked;
-                if (!isIdValid(o))
-                {
-                    continue;
-                }
                 String scripts = bridgeScripts(o);
                 String objvars = bridgeObjVars(o);
                 if (!scripts.equals("none") || !objvars.equals("none"))
                 {
-                    items.add(gm_bridge_lib.oidString(o) + "(scripts=" + scripts + " objvars=" + objvars + ")");
+                    entry = gm_bridge_lib.oidString(o) + "(scripts=" + scripts + " objvars=" + objvars + ")";
                 }
             }
+            if (entry != null && items.length() + entry.length() + 1 > HANDBACK_CHARS)
+            {
+                break; // it is the first of the next page
+            }
+            ++looked;
+            if (entry != null)
+            {
+                items.append(items.length() == 0 ? "" : ",").append(entry);
+            }
         }
-        sb.append(" items=").append(items.isEmpty() ? "none" : String.join(",", items)).append(" looked=").append(looked);
+        sb.append(" items=").append(items.length() == 0 ? "none" : items.toString()).append(" from=").append(from)
+                .append(" looked=").append(looked).append(" more=").append(from + looked < all.size() ? "1" : "0");
         detail[0] = sb.toString();
         return true;
     }
@@ -826,6 +881,13 @@ public class gm_bridge_player extends script.base_script
         String verb = gm_bridge_lib.str(p, "verb");
         String[] detail = new String[1];
         List<String> objects = new ArrayList<>();
+        boolean hasObjects = verb.equals("grant") || verb.equals("spawn") || verb.equals("scene") || verb.equals("chronicle") || verb.equals("prop") || verb.equals("waypoint");
+        if (!gm_bridge_lib.present(self, true))
+        {
+            // bridge 10: the player is checked again as the verb runs, not only when the console handed it over
+            gm_bridge_lib.writeResult(id, false, getPlayerName(self), "player offline: not connected and in the world when the verb ran; nothing done", hasObjects ? objects : null);
+            return SCRIPT_CONTINUE;
+        }
         boolean ok;
         try
         {
@@ -912,7 +974,7 @@ public class gm_bridge_player extends script.base_script
                     ok = doEffect(self, p, detail);
                     break;
                 case "handback":
-                    ok = doHandback(self, detail);
+                    ok = doHandback(self, p, detail);
                     break;
                 default:
                     ok = false;
@@ -928,7 +990,6 @@ public class gm_bridge_player extends script.base_script
             ok = false;
             detail[0] = "exception: " + t;
         }
-        boolean hasObjects = verb.equals("grant") || verb.equals("spawn") || verb.equals("scene") || verb.equals("chronicle") || verb.equals("prop") || verb.equals("waypoint");
         gm_bridge_lib.writeResult(id, ok, getPlayerName(self), detail[0], hasObjects ? objects : null);
         return SCRIPT_CONTINUE;
     }
@@ -1706,6 +1767,10 @@ public class gm_bridge_player extends script.base_script
     private boolean doSpawn(obj_id self, dictionary p, String[] detail, List<String> objects) throws InterruptedException
     {
         String mobile = gm_bridge_lib.str(p, "mobile");
+        if (!wholeNumbers(p, detail, "count", "radius", "level"))
+        {
+            return false;
+        }
         int count = gm_bridge_lib.num(p, "count", 1, 1, 20);
         int radius = gm_bridge_lib.num(p, "radius", 15, 0, 100);
         int level = gm_bridge_lib.num(p, "level", -1, 1, 90);
@@ -1728,7 +1793,13 @@ public class gm_bridge_player extends script.base_script
             {
                 break;
             }
-            attachScript(mob, "gm.gm_lease");
+            String why = gm_bridge_lib.leasePlaced(mob, null);
+            if (why != null)
+            {
+                destroyObject(mob);
+                detail[0] = "spawned " + mobile + " x" + objects.size() + " of " + count + ": " + why;
+                return !objects.isEmpty();
+            }
             objects.add(gm_bridge_lib.oidString(mob));
         }
         detail[0] = "spawned " + mobile + " x" + objects.size() + (objects.size() < count ? " of " + count + " (unknown mobile or create failed)" : "")
@@ -1764,6 +1835,13 @@ public class gm_bridge_player extends script.base_script
             detail[0] = "scripts: keep, or leave it out";
             return false;
         }
+        // bridge 10: every number is checked before anything is created
+        if (!wholeNumbers(p, detail, "x", "z", "minutes", "task"))
+        {
+            return false;
+        }
+        int minutes = gm_bridge_lib.num(p, "minutes", 60, 1, 720);
+        int task = gm_bridge_lib.num(p, "task", 1, 1, pgc_quests.PGC_QUEST_MAX_NUM_TASKS);
         if (!gm_bridge_lib.leased())
         {
             detail[0] = gm_bridge_lib.NOT_LEASED + "; nothing placed";
@@ -1795,14 +1873,24 @@ public class gm_bridge_player extends script.base_script
         setName(made, name);
         setObjVar(made, gm_prop.VAR + ".player", getPlayerName(self));
         setObjVar(made, gm_prop.VAR + ".text", text);
-        setObjVar(made, gm_prop.VAR + ".minutes", gm_bridge_lib.num(p, "minutes", 60, 1, 720));
+        setObjVar(made, gm_prop.VAR + ".minutes", minutes);
         if (!chronicle.isEmpty())
         {
             setObjVar(made, gm_prop.VAR + ".chronicle", chronicle);
-            setObjVar(made, gm_prop.VAR + ".task", gm_bridge_lib.num(p, "task", 1, 1, pgc_quests.PGC_QUEST_MAX_NUM_TASKS));
+            setObjVar(made, gm_prop.VAR + ".task", task);
         }
-        attachScript(made, "gm.gm_prop");
-        attachScript(made, "gm.gm_lease");
+        // it goes with the lease it was placed under; one the game saves, or one not set up, is destroyed again
+        String why = gm_bridge_lib.leasePlaced(made, null);
+        if (why == null && attachScript(made, "gm.gm_prop") != SCRIPT_CONTINUE)
+        {
+            why = "gm.gm_prop could not be attached";
+        }
+        if (why != null)
+        {
+            destroyObject(made);
+            detail[0] = why + "; nothing placed";
+            return false;
+        }
         objects.add(gm_bridge_lib.oidString(made));
         detail[0] = "placed \"" + name + "\" at " + (int)at.x + " " + (int)at.z + " on " + at.area + " for " + getPlayerName(self)
                 + (chronicle.isEmpty() ? "" : "; using it completes task " + getIntObjVar(made, gm_prop.VAR + ".task") + " of chronicle " + chronicle);
@@ -1823,6 +1911,10 @@ public class gm_bridge_player extends script.base_script
         if (name.length() > 40)
         {
             detail[0] = "name: up to 40 characters";
+            return false;
+        }
+        if (!wholeNumbers(p, detail, "count", "radius", "level", "minutes"))
+        {
             return false;
         }
         int count = gm_bridge_lib.num(p, "count", 1, 1, 6);
@@ -1856,6 +1948,13 @@ public class gm_bridge_player extends script.base_script
             {
                 break;
             }
+            String why = gm_bridge_lib.leasePlaced(mob, null);
+            if (why != null)
+            {
+                destroyObject(mob);
+                detail[0] = "scene " + scene + ": " + mobile + " x" + objects.size() + " of " + count + ": " + why;
+                return !objects.isEmpty();
+            }
             setObjVar(mob, gm_actor.VAR + ".scene", scene);
             if (toughness.equals("elite") || toughness.equals("boss"))
             {
@@ -1871,7 +1970,6 @@ public class gm_bridge_player extends script.base_script
                 ai_lib.setDefaultCalmBehavior(mob, ai_lib.BEHAVIOR_SENTINEL);
             }
             attachScript(mob, "gm.gm_actor");
-            attachScript(mob, "gm.gm_lease");
             messageTo(mob, "gmActorExpire", null, minutes * 60, false);
             faceTo(mob, self);
             objects.add(gm_bridge_lib.oidString(mob));
@@ -2812,6 +2910,13 @@ public class gm_bridge_player extends script.base_script
         List<String> objects = new ArrayList<>();
         String detail;
         boolean ok = false;
+        if (!gm_bridge_lib.present(self, true))
+        {
+            // bridge 10: checked again here; nothing is activated for a player who is no longer in the world
+            utils.removeScriptVarTree(self, CHRONICLE);
+            gm_bridge_lib.writeResult(id, false, getPlayerName(self), "player offline: not connected and in the world when the chronicle was to be activated; not activated", objects);
+            return SCRIPT_CONTINUE;
+        }
         try
         {
             obj_id[] before = utils.getObjIdArrayScriptVar(self, CHRONICLE + ".before");

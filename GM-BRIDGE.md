@@ -14,13 +14,13 @@ unless a handler explicitly removes them.
 | File | Entry point and lifetime |
 | --- | --- |
 | `script/gm/gm_bridge.java` | The engine's built-in `game any runScript gm.gm_bridge` console command invokes public handlers by name with a string argument and a string result. The handler has no object or script attachment. Planet-local calls target the relevant game server. Player and actor verbs use `remoteMessageTo` to reach the authoritative object. |
-| `script/gm/gm_bridge_player.java` | Attached once by `base_player.OnLogin` and retained across logins. `OnAttach` covers the first login, subsequent triggers emit login and logout, and `gmBridgeDo` runs player verbs. It also observes survey, chat report, and other player events. From bridge 10 it holds the service's interests (script variables only, at most eight, dropped at logout) and hears `OnSomeTaskCompleted`, `OnAddedToGroup`, `OnGroupFormed` and `OnCollectionSlotModified`; each returns at once when no interest is set, and every one returns `SCRIPT_CONTINUE`. |
+| `script/gm/gm_bridge_player.java` | Attached once by `base_player.OnLogin` and retained across logins. `OnAttach` covers the first login, subsequent triggers emit login and logout, and `gmBridgeDo` runs player verbs. It also observes survey, chat report, and other player events. From bridge 10 it holds the service's interests (script variables only, at most eight, dropped at logout) and hears `OnSomeTaskCompleted`, `OnAddedToGroup`, `OnGroupFormed`, `OnGroupMembersChanged` and `OnCollectionSlotModified`; each returns at once when no interest is set, and every one returns `SCRIPT_CONTINUE`. A player verb, and every check it defers, runs only for a player who is connected, in the world and authoritative there. |
 | `script/gm/gm_actor.java` | Attached when the bridge spawns an actor directly or a world keeper spawns a cast member. Handles actor triggers and `gmActorDo`. The script goes with the actor on expiry, explicit despawn, or keeper cleanup. |
 | `script/gm/gm_prop.java` | Attached by the player handler to a search prop. Handles the radial action or container open. Discovery or expiry destroys the prop and its attachment. |
 | `script/gm/gm_world.java` | Attached by the world verb to the keeper object for managed cast. Its timer maintains the cast and its destroy trigger cleans up living children. Explicit world removal also cleans up the children. The keeper and its cast are transient. |
 | `script/gm/gm_chronicle.java` | Attached by `watchChronicle` to the game's Chronicle quest item before activation. It reports lifecycle and task events and stays with the item until destruction. An existing item returned to inventory can be used again. |
 | `script/gm/gm_news.java` | Attached by the NewsNet template. It reads the edition and expiry on the planet object and handles the stock Read Headline menu action. It stays with the terminal. From bridge 10 `OnInitialize` and `OnAttach` give each terminal a 20 m trigger volume of its own; a player entering it while the edition carries a stamp they have not heard reads one chat-box line with the filtered title. |
-| `script/gm/gm_lease.java` | Bridge 10. Attached by the bridge to everything it places in the world: actors, props, `spawn` creatures, `world` objects and keepers, lairs. Every 30 seconds it reads the bridge's lease; once the lease has run out or was ended it takes its object off the planetary map and destroys it (a keeper's destroy trigger takes its cast, a lair's its creatures). It goes with its object. |
+| `script/gm/gm_lease.java` | Bridge 10. Attached by the bridge to everything it places in the world: actors, props, `spawn` creatures, `world` objects, keepers and the characters a keeper spawns, lairs. Each carries the id of the lease it was placed under (objvar `gm_lease.id`). `OnAttach` and `OnInitialize` start a look every 30 seconds; once that id is not the live lease's (it ran out, was ended, or a new one was taken since) it removes its object: a creature is made invulnerable and taken out of combat first, a lair's creatures get the same script and go with it, a corpse goes with its loot. A removal the game refuses is tried again at the next look. It goes with its object. |
 | `script/library/gm_bridge_lib.java` | Shared protocol, event log, and Chronicle helpers. Like other `script.library` classes, callers import it and no object attaches it. |
 
 ## Game files with bridge hooks
@@ -37,12 +37,16 @@ unless a handler explicitly removes them.
 
 The service holds a lease on each game server with the console verb `lease`
 (`renew` with a time of 60 to 3600 seconds, `off`, `get`). It is kept as a
-system property of that game server's Java VM (`gm.bridge.lease.until`), so
-every script class sees one value, and only in memory: a game server starts
-without one. Without a lease the bridge writes no player observation (login,
-logout, survey, report, Chronicle, scene, prop and interest events), places
-nothing, keeps no interest, and what it placed removes itself within 30
-seconds. The game's own behaviour does not depend on it.
+system property of that game server's Java VM (`gm.bridge.lease`: its end and
+its id), so every script class sees one value, and only in memory: a game
+server starts without one. A renew of a live lease keeps its id; a renew that
+finds none starts a new one. Without a lease the bridge writes no player
+observation (login, logout, survey, report, Chronicle, scene, prop and interest
+events), places nothing, keeps no interest, and what it placed removes itself
+within 30 seconds of the end; so does what was placed under an earlier lease
+when a new one has been taken since. The bridge places nothing the game saves:
+an object whose template persists by default is destroyed again and refused.
+The game's own behaviour does not depend on it.
 
 ## What outlives the bridge
 

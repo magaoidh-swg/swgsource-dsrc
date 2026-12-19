@@ -60,9 +60,11 @@ public class gm_world extends script.base_script
     /** Fill every slot whose character is missing; one that was defeated comes back after the respawn time. */
     private void keep(obj_id self) throws InterruptedException
     {
-        if (!gm_bridge_lib.leased())
+        // bridge 10: no character comes once the keeper's lease is not the live one (gm.gm_lease removes the keeper)
+        String stamp = getStringObjVar(self, gm_bridge_lib.LEASE_STAMP);
+        if (stamp == null || !stamp.equals(gm_bridge_lib.leaseId()))
         {
-            return; // bridge 10: no character comes back without the service's lease; gm.gm_lease removes the keeper
+            return;
         }
         String mobile = getStringObjVar(self, VAR + ".mobile");
         String name = getStringObjVar(self, VAR + ".name");
@@ -106,8 +108,13 @@ public class gm_world extends script.base_script
                 at.y = getHeightAtLocation(at.x, at.z);
             }
             obj_id mob = level > 0 ? create.object(mobile, at, level) : create.object(mobile, at);
-            if (!isIdValid(mob))
+            // bridge 10: each character goes with the keeper's lease, or is not kept
+            if (!isIdValid(mob) || gm_bridge_lib.leasePlaced(mob, stamp) != null)
             {
+                if (isIdValid(mob))
+                {
+                    destroyObject(mob);
+                }
                 setObjVar(self, VAR + ".failed", 1);
                 return;
             }
