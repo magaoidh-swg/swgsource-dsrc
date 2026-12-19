@@ -67,7 +67,7 @@ The work on one game server is bounded:
 - handback mode starts at most 10 characters' jobs a second (`HANDBACK_BATCH`), the first a second after the call.
 
 Every job ends in exactly one answer, a `result` for a request and a `handback` event otherwise:
-`handback <Name> cleaned: ...`, `handback <Name> stopped: <why>` (moved to another game server, superseded by a newer
+`handback <Name> cleaned: ...`, `handback <Name> stopped: <why>` (moved to another game server, taken over by a newer
 clean, handback mode resumed or replaced, the player logged out or left), or `handback <Name> failed: <why>` (a
 step's error, caught and logged: the observer stays, so the next login in handback mode cleans the character). A
 character whose authority moves to another game server process mid-job is reported `stopped: moved to another game

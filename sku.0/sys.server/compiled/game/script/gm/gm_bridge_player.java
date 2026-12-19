@@ -993,8 +993,8 @@ public class gm_bridge_player extends script.base_script
      * job queued when a character's login or arrival is on a game server in handback mode (how=login: the game runs
      * OnLogin at every scene's ready, a login or an arrival from another game server). The job is kept on the character
      * (HANDBACK_JOB: "<how>|<id>|<mode>|<process>|<n>"). A live job it replaces ends here, in its one answer:
-     * "stopped: moved to another game server" when it began on another game server process, else "stopped: superseded
-     * by a newer clean of this character". mode: the handback mode's id the job belongs to, or "" for a request. The
+     * "stopped: moved to another game server" when it began on another game server process, else "stopped: a newer
+     * clean of this character took over". mode: the handback mode's id the job belongs to, or "" for a request. The
      * work is done by gmHandbackStep, at least HANDBACK_DELAY seconds later, never in the handler that starts it.
      */
     private static void startClean(obj_id self, String how, String id, String mode, float delay) throws InterruptedException
@@ -1004,7 +1004,7 @@ public class gm_bridge_player extends script.base_script
         {
             String[] was = jobParts(old);
             endJob(self, old, was[0], was[1], false, "handback " + getPlayerName(self) + " stopped: "
-                    + (was[3].equals(gm_bridge_lib.processToken()) ? "superseded by a newer clean of this character; the newer one answers" : "moved to another game server"));
+                    + (was[3].equals(gm_bridge_lib.processToken()) ? "a newer clean of this character took over; the newer one answers" : "moved to another game server"));
         }
         String job = how + "|" + id + "|" + mode + "|" + gm_bridge_lib.processToken() + "|" + System.nanoTime();
         utils.setScriptVar(self, HANDBACK_JOB, job);
@@ -1122,7 +1122,7 @@ public class gm_bridge_player extends script.base_script
      * Every job ends in exactly one answer (endJob), a result for a request and a "handback" event otherwise:
      * "handback <Name> cleaned: items=<objects cleaned> looked=<n> checked=<n> kept=<invulnerable|none>
      * left=<none|<oid>(scripts=<...> objvars=<...>),...> observer=<detached|stays>" (ok only with left=none and
-     * observer=detached), "handback <Name> stopped: <why>" (moved to another game server, superseded, handback mode
+     * observer=detached), "handback <Name> stopped: <why>" (moved to another game server, taken over, handback mode
      * resumed or replaced, logged out), or "handback <Name> failed: <why>" (a step's error, caught: the observer stays,
      * so the next login here in handback mode cleans the character). The objvar invulnerable is kept (the game's own GM
      * command sets it too) and named in kept. Not from an eval's code (gm_bridge_lib.evalOnStack).
@@ -1143,7 +1143,7 @@ public class gm_bridge_player extends script.base_script
         if (!job.equals(utils.getStringScriptVar(self, HANDBACK_JOB)) || !here)
         {
             // not the live job here: it began on another game server process (the character moved), or a newer one took over
-            endJob(self, job, how, id, false, "handback " + name + " stopped: " + (here ? "superseded by a newer clean of this character; the newer one answers" : "moved to another game server"));
+            endJob(self, job, how, id, false, "handback " + name + " stopped: " + (here ? "a newer clean of this character took over; the newer one answers" : "moved to another game server"));
             return SCRIPT_CONTINUE;
         }
         try
