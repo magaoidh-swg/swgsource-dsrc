@@ -120,6 +120,15 @@ answer with nothing waiting is exactly as before. A read sent to another game
 server than the one that took the grant does not know it and shows the score
 without the suffix until the game applies the points.
 
+`pending=` is an estimate, not the game's queue. Any change of either raw score
+objvar of the region drops the record for both sides, whatever changed it: the
+game applying this grant, but also an unrelated adjustment (a player's kill, a
+mission, another game server's queue) or the decay. Then the suffix is gone
+although some of the points may still be waiting. The 120 second drop is made
+at the next `gcw_status` read or `gcw` grant of that region on that game
+server, not on a clock of its own. The service should treat the suffix as a
+hint that a grant is on its way, never as a figure to add to the score.
+
 ## Windows and what closes them (bridge 10)
 
 The bridge opens these windows on a player's client (`hello` answers
@@ -132,15 +141,46 @@ The bridge opens these windows on a player's client (`hello` answers
 | `narrate how=box` | `gmBridgeDo` `narrate` | The player only, or the logout. It has no lifetime, no handler and no record: it answers nothing. |
 | The NewsNet edition (`gm.gm_news`, Read Headline) | the terminal's menu | The player only, or the logout. It has no lifetime, no handler and no record. |
 
-The bridge opens no other window (no reward choice and no conversation window).
+The bridge opens no other window, and there is no separate reward window: the
+service's reward choices are ordinary `ask kind=list` pages, and they end
+exactly as every `ask` window does. Nor is there a conversation window.
 
-Closing an `ask` window drops its record (`gm_ask.<page id>` and its place in
-`gm_ask.pids`) first and then closes the page on the client
-(`forceCloseSUIPage`). A click the client still sends for a page whose record
-is gone writes nothing, so a question that has ended can never answer. A
-close at its time, at the end of its lease, by `action=close`, at a handback
-clean or at a logout writes no `answer` event: the service records the
-question's end itself. `ask action=close` answers the result
+Closing an `ask` window closes the page on the client (`forceCloseSUIPage`,
+which also drops it on the game server, so a click the client still sends
+reaches no handler) and then drops its record (`gm_ask.<page id>` and its place
+in `gm_ask.pids`). A close at its time, at the end of its lease, by
+`action=close`, at a handback clean or at a logout writes no `answer` event:
+the service records the question's end itself.
+
+A click answers only when all of these hold when it arrives
+(`gmBridgeAnswer`); otherwise its window is closed, its record dropped, and
+nothing is written:
+
+- the window is still in its time: each window keeps its end as game time in
+  whole seconds (`gm_ask.<page id>.ends`, the time it opened plus `seconds`),
+  and a click at or after it is too late. The game's delayed messages are due
+  at the same second and can run later under load (`MessageToQueue` delivers a
+  message only once its whole-second time is strictly below the frame's), so a
+  click that comes before `gmBridgeAskEnd` has run can still be past the end;
+- the window was opened under a lease (`gm_ask.<page id>.lease` is not empty)
+  and that is still the live lease: a click between the lease's end and the
+  next 30 second look is refused the same way. A window opened without a lease
+  never answers;
+- no close of it has failed (below).
+
+The first click that answers forgets its window and closes every other window
+open for the same question id before its one `answer` event (the service may
+open one question on two pages): one question gives one answer.
+
+While a handback clean of the character runs (from `handback action=clean`,
+or handback mode's clean of it, until its one answer), `ask` and
+`narrate how=timer` open nothing and fail with
+`a handback clean of this character is running; no window opens until it ends`.
+`ask action=close` still works. The clean closes the windows in its first
+phase and once more right before it detaches the observer; if a page still
+cannot be closed then, the clean fails
+(`handback <Name> failed: a window could not be closed (page=<ids>), after <n> objects cleaned; the observer stays`)
+and the observer stays, so no page is left without its handler and its end. `ask action=close` answers the result
 `closed ask=<id> page=<page id>[,...]`, or `no window ask=<id>` (also ok) when
 none of that question is open. A window opened without a lease closes only at
 its time, by the player, by `action=close`, at a clean or at the logout. When
@@ -148,9 +188,32 @@ the window's end cannot be queued the window is closed again and `ask` fails
 (`the window could not be given its time; closed again`).
 
 `forceCloseSUIPage` fails only for a page the game no longer has or a player
-whose client is not connected; an `ask` record is dropped either way. The
-countdown bar keeps its id when it cannot be closed (as before), and the look
-tries again 30 seconds later.
+whose client is not connected; a property set on the page tells the two apart,
+as for the countdown bar. A page that is gone drops its record. An `ask` page
+that is still there keeps its record, marked `gm_ask.<page id>.closing`: it
+answers nothing, and its end, the next look and a handback clean close it
+again. The countdown bar keeps its id when it cannot be closed (as before),
+and the look tries again 30 seconds later. The logout drops every record and
+the bar's id (the engine drops the player's pages).
+
+The look is queued at most once: the bridge asks the game whether
+`gmBridgeWindowLook` is queued on the player (`hasMessageTo`), and keeps a
+marker (`gm_window.look`, the game time it queued one) only for the rest of
+that second, since a message sent in a frame joins the object's queue at the
+frame's end. A failed `messageTo` clears the marker, and so do the handback
+clean and the logout. A script variable survives a detach of the observer
+while the look it stood for does not reach a handler, so the marker alone is
+never trusted.
+
+When the character's authority moves to another game server process (a
+server crossing, a planet change), its page ids, its script variables (the
+`gm_ask` records, the bar's id, the marker) and its queued messages (each
+window's end, the look) move with it. Each game server process has its own
+lease, with its own id, kept in that process's memory. So a window opened under
+the old process's lease is closed by the destination's next look even when the
+destination is leased too: its stamp is not the destination's lease id. Until
+that look a click there is refused (the stamp is not the live lease), and its
+end still closes it at its time.
 
 ## Task interest baseline
 
